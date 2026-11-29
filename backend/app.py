@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.grounding import parse_box
-from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question
+from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question, question_fallback
 from backend.models import MODELS, catalog
 from backend.detection import DetectionRequest, DetectorSchedule, validate_detections, counts
 from backend.generation import GenerationProfile, default_profile, repeated_suffix
@@ -766,16 +766,24 @@ class Lab:
             packet = response.json()
             choice = packet['choices'][0]
             finish = choice.get('finish_reason')
-            if finish != 'stop':
-                LOG.warning('Router finish=%s usage=%s content_chars=%d reasoning_chars=%d',
-                            finish, packet.get('usage'),
-                            len(choice['message'].get('content') or ''),
-                            len(choice['message'].get('reasoning_content') or ''))
-                if finish == 'length':
-                    raise ValueError('Маршрутизация: достигнут лимит генерации')
-                raise ValueError(f'Маршрутизация не завершена ({finish})')
-            answer, _ = split_reasoning(choice['message'].get('content') or '', '')
-            command = parse_command(answer)
+            try:
+                if finish != 'stop':
+                    LOG.warning('Router finish=%s usage=%s content_chars=%d reasoning_chars=%d',
+                                finish, packet.get('usage'),
+                                len(choice['message'].get('content') or ''),
+                                len(choice['message'].get('reasoning_content') or ''))
+                    if finish == 'length':
+                        raise ValueError('Маршрутизация: достигнут лимит генерации')
+                    raise ValueError(f'Маршрутизация не завершена ({finish})')
+                answer, _ = split_reasoning(choice['message'].get('content') or '', '')
+                command = parse_command(answer)
+            except ValueError:
+                if not question_fallback(text):
+                    raise
+                # Never repair or execute the rejected command. Use the original question.
+                LOG.warning('Invalid route for visual question; using read-only inference',
+                            exc_info=True)
+                command = Command(action='ask')
             with self.lock:
                 if epochs != (self.orientation_epoch, self.track_epoch) or not self.frame or not self.ready():
                     raise RuntimeError('Состояние изменилось; повторите команду')
@@ -931,7 +939,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.18', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.19', lifespan=lifespan)
 
 
 @app.middleware('http')

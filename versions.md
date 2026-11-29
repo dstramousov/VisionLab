@@ -110,3 +110,9 @@ Initial control and observation panel.
 - Keep photo and camera controls in the left source section; preserve workspace modes and detection/attention actions.
 - Show source, autoanalysis, language model and YOLOE status in collapsible section headers.
 - Preserve existing model registry, inference, API, and settings behavior.
+
+## v0.0.18 -> v0.0.19
+
+- Bypass routing for common image descriptions; recover recognized visual questions from invalid or incomplete router output using the original image question only.
+- Keep strict command validation and reject failed control requests.
+- Restore YOLOE in the detector section title and document the dialogue fallback.

@@ -298,12 +298,12 @@ function renderFocus(s) {
   if (![...$('verify-interval').options].some(o=>Number(o.value)===s.attention.verify_interval)) $('verify-interval').add(new Option(s.attention.verify_interval+' сек.',s.attention.verify_interval));
   $('verify-interval').value=String(s.attention.verify_interval);
   $('find').disabled = !s.source_ready || !s.model || s.busy || s.auto || !s.models.find(m=>m.id===s.settings.model_id)?.grounding;
-  $('track').disabled = $('find').disabled || !s.camera;
+  $('track').disabled = $('find').disabled || !(s.camera||s.video_file?.playing);
   $('refine').disabled = $('find').disabled || s.tracking || !f?.box;
   if (f?.refinement) $('focus-status').textContent += ' · уточнение: '+(states[f.refinement] || f.refinement);
   if (s.tracking) $('focus-status').textContent += ' · проверок: '+s.verifications+(f?.verification?' · '+f.verification:'');
   $('track').classList.toggle('active',s.tracking);
-  $('focus-view').textContent = showFocus ? (s.static_image?'Исходное фото':'Живое видео') : 'Кадр поиска';
+  $('focus-view').textContent = showFocus ? (s.static_image?'Исходное фото':s.video_file?'Воспроизведение':'Живое видео') : 'Кадр поиска';
   $('focus-image').hidden = !showFocus || !f;
   $('video').hidden = showFocus && !!f;
   if (showFocus && f) $('live').textContent = 'КАДР ПОИСКА';
@@ -318,13 +318,13 @@ function setSettingsIndicator(id, state, text, detail = text) {
 
 function renderSettingsIndicators(s) {
   if (workspaceMode === 'photo') {
-    setSettingsIndicator('source', s.static_image ? 'ready' : 'off',
-      s.static_image ? 'Фото' : 'Нет фото');
+    setSettingsIndicator('source', s.static_image || s.video_file ? 'ready' : 'off',
+      s.video_file ? (s.video_file.playing?'Видео ▶':'Видео ‖') : s.static_image ? 'Фото' : 'Нет файла');
   } else {
     setSettingsIndicator('source', s.camera ? 'ready' : s.camera_active ? 'loading' : 'off',
       s.camera ? 'LIVE' : s.camera_active ? 'Ожидание' : 'Выкл.');
   }
-  setSettingsIndicator('analysis', s.auto ? 'ready' : 'off', s.auto ? 'Авто' : 'Выкл.');
+  setSettingsIndicator('analysis', s.auto ? (s.video_file&&!s.video_file.playing?'loading':'ready') : 'off', s.auto ? (s.video_file&&!s.video_file.playing?'Пауза':'Авто') : 'Выкл.');
   const modelId = s.settings.model_id;
   const spec = s.models.find(model => model.id === modelId);
   const shortName = {qwen: 'Qwen', smol500: 'Smol 500M', smol22: 'Smol 2.2B'}[modelId];
@@ -345,24 +345,27 @@ async function refresh() {
     actionButton('model',s.model_active,'Включить модель','Выключить модель','model-on','model-off');
     actionButton('auto',s.auto,'Начать анализ','Остановить анализ','auto-on','auto-off');
     currentStatus = s;
-    if(!modeSwitching && s.static_image && workspaceMode!=='photo') setMode('photo');
+    if(!modeSwitching && (s.static_image||s.video_file) && workspaceMode!=='photo') setMode('photo');
     else if(!modeSwitching && s.camera_active && workspaceMode!=='video') setMode('video');
+    updateSourceVisibility();
+    renderPlayer(s.video_file);
     dialogueBusy = s.busy;
     updateChatTools();
     $('observations-live').hidden = !s.auto;
-    $('auto').disabled=!s.auto&&(!s.camera||!s.model||s.tracking); $('snapshot').disabled=!s.source_ready||!s.model||s.busy;
+    $('auto').disabled=!s.auto&&(!(s.camera||s.video_file?.playing)||!s.model||s.tracking); $('snapshot').disabled=!s.source_ready||!s.model||s.busy;
     $('question').querySelector('button').disabled=!s.source_ready||!s.model||s.busy;
-    $('live').textContent=s.static_image?'ФОТО':s.camera?'LIVE':'OFF';$('placeholder').hidden=s.source_ready;
-    $('placeholder').textContent=workspaceMode==='photo'?'Выберите фотографию':'Камера выключена';
-    $('photo-clear').disabled=!s.static_image||s.busy||photoUploading;
-    const source=s.static_image?'/api/image?v='+photoRevision:s.camera?'/api/stream':'';
+    $('live').textContent=s.video_file?(s.video_file.playing?'PLAY':'ПАУЗА'):s.static_image?'ФОТО':s.camera?'LIVE':'OFF';$('placeholder').hidden=s.source_ready;
+    $('placeholder').textContent=workspaceMode==='photo'?'Откройте фото или видео':'Камера выключена';
+    $('photo-clear').disabled=(!s.static_image&&!s.video_file)||s.busy||photoUploading;
+    const media=s.video_file;
+    const source=media?(media.playing?'/api/stream?file='+media.id:'/api/video/frame?id='+media.id+'&frame='+media.frame):s.static_image?'/api/image?v='+photoRevision:s.camera?'/api/stream':'';
     if(source && $('video').getAttribute('src')!==source) $('video').src=source;
     if(!source)$('video').removeAttribute('src');
     $('model_id').disabled=s.model_active||s.busy;
     $('photo').disabled=$('photo-pick').disabled=s.camera_active||s.busy||photoUploading;
-    if(!s.static_image && !photoUploading) photoName='';
-    $('photo-name').textContent=s.static_image?(photoName||'Фотография загружена')+(s.photo_size?' · рабочий кадр '+s.photo_size.join(' × ')+' px':''):'Фотография не загружена';
-    $('source-title').textContent=workspaceMode==='photo'?'Фотография':'Видеопоток';
+    if(!s.static_image && !s.video_file && !photoUploading) photoName='';
+    $('photo-name').textContent=media?`${media.name} · ${media.size.join(' × ')} px · ${formatTime(media.duration)} · ${Number(media.fps.toFixed(2))} FPS · рабочий кадр ${media.working_size.join(' × ')} px`:s.static_image?(photoName||'Фотография загружена')+(s.photo_size?' · рабочий кадр '+s.photo_size.join(' × ')+' px':''):'Файл не загружен';
+    $('source-title').textContent=media?'Видеофайл':workspaceMode==='photo'?'Фотография':'Видеопоток';
     renderSettingsIndicators(s);
     const spec=s.models.find(m=>m.id===$('model_id').value);
     $('model-info').textContent=spec?`${spec.engine} · ${spec.grounding?'поиск экспериментальный':'описание / вопросы'} · контекст ${spec.context}`:'';
@@ -370,16 +373,16 @@ async function refresh() {
     $('detector-state').textContent=s.detector_error|| (s.detector_ready?'Готов':s.detector_active?'Загрузка…':'Выключен');
     $('detect-run').disabled=!s.source_ready||!s.detector_ready||s.detector_busy;
     $('detect-clear').disabled=!s.detection&&!s.detector_busy&&!s.detector_auto;
-    $('detect-auto').disabled=!s.detector_auto&&(!s.camera||!s.detector_ready);
-    $('detect-auto').textContent=s.detector_auto?'Остановить автодетекцию':'Начать автодетекцию';
+    $('detect-auto').disabled=!s.detector_auto&&(!(s.camera||s.video_file)||!s.detector_ready);
+    $('detect-auto').textContent=s.detector_auto?(media&&!media.playing?'Автодетекция · пауза (остановить)':'Остановить автодетекцию'):'Начать автодетекцию';
     $('detect-auto').classList.toggle('active',!!s.detector_auto);
     $('detect-view').disabled=!s.detection;
-    $('detect-view').textContent=showDetection?'Живое видео':'Кадр детекции';
-    $('detect-result').textContent=s.detection?Object.entries(s.detection.counts).map(([label,n])=>`${label}: ${n}`).join(' · ')+` | ${s.detection.seconds} сек. · ${s.detection.device}`+(s.detector_busy?' · обновление…':''):s.detector_busy?'Детекция…':(s.detector_error||'');
-    $('observations-live').hidden=!(s.auto||s.detector_auto);
+    $('detect-view').textContent=showDetection?(media?'Воспроизведение':'Живое видео'):'Кадр детекции';
+    $('detect-result').textContent=s.detection?Object.entries(s.detection.counts).map(([label,n])=>`${label}: ${n}`).join(' · ')+` | ${s.detection.seconds} сек. · ${s.detection.device}`+(s.detection.video_position==null?'':` · кадр ${s.detection.video_frame+1} · ${formatTime(s.detection.video_position,true)}`)+(s.detector_busy?' · обновление…':''):s.detector_busy?'Детекция…':(s.detector_error||'');
+    $('observations-live').hidden=!(s.auto||s.detector_auto)||(!!media&&!media.playing);
     if(s.last_time&&s.last_time!==lastStamp){lastStamp=s.last_time;$('last').src='/api/last?t='+Date.now();$('stamp').textContent=s.last_time;$('last-placeholder').hidden=true;}
-    $('status').textContent=`Источник: ${s.static_image?'фото':s.camera?'камера':'выключен'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nYOLOE: ${s.detector_ready?'готов':s.detector_active?'загрузка…':'выключен'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
-    $('metrics').textContent=`${workspaceMode==='video'?'FPS: '+s.fps+'   ·   ':''}RAM свободно: ${s.ram} GiB   ·   VRAM занято / всего: ${s.gpu} MiB   ·   Анализ: ${s.busy?s.elapsed:s.duration} сек. · YOLOE: ${s.detector_busy?'анализ…':(s.detector_duration??0)+' сек.'} · ток/с: ${s.tokens_per_second == null?'—':Number(s.tokens_per_second).toFixed(1)}`;
+    $('status').textContent=`Источник: ${media?'видеофайл':s.static_image?'фото':s.camera?'камера':'выключен'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nYOLOE: ${s.detector_ready?'готов':s.detector_active?'загрузка…':'выключен'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
+    $('metrics').textContent=`${workspaceMode==='video'||media?'FPS: '+s.fps+'   ·   ':''}RAM свободно: ${s.ram} GiB   ·   VRAM занято / всего: ${s.gpu} MiB   ·   Анализ: ${s.busy?s.elapsed:s.duration} сек. · YOLOE: ${s.detector_busy?'анализ…':(s.detector_duration??0)+' сек.'} · ток/с: ${s.tokens_per_second == null?'—':Number(s.tokens_per_second).toFixed(1)}`;
     if(s.error)$('error').textContent=s.error;
     renderFocus(s);
     renderDetection(s);
@@ -414,7 +417,7 @@ $('help').onclick=()=>$('manual').showModal();
 $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$('question').querySelector('button').disabled)$('question').requestSubmit();}});
 
 $('photo-pick').onclick=()=>$('photo').click();
-$('photo').onchange=async()=>{try{const file=$('photo').files[0];if(!file)return;photoUploading=true;$('photo-pick').disabled=true;$('error').textContent='';const res=await fetch('/api/image',{method:'POST',body:file});if(!res.ok){const data=await res.json();throw Error(data.detail||res.status);}photoName=file.name;photoRevision=Date.now();showFocus=false;showDetection=true;setMode('photo');await refresh();}catch(e){$('error').textContent=e.message;}finally{photoUploading=false;$('photo').value='';await refresh();}};
+$('photo').onchange=async()=>{try{const file=$('photo').files[0];if(!file)return;photoUploading=true;$('photo-pick').disabled=true;$('error').textContent='';const isVideo=file.name.toLowerCase().endsWith('.mp4')||file.type==='video/mp4';const res=await fetch(isVideo?'/api/video?name='+encodeURIComponent(file.name):'/api/image',{method:'POST',body:file});if(!res.ok){const data=await res.json();throw Error(data.detail||res.status);}photoName=file.name;photoRevision=Date.now();showFocus=false;showDetection=true;setMode('photo');await refreshAfterAction();}catch(e){$('error').textContent=e.message;}finally{photoUploading=false;$('photo').value='';await refreshAfterAction();}};
 $('model_id').onchange=async()=>{try{await save();loadSettings(await api('status'));await refresh();}catch(e){$('error').textContent=e.message;initialized=false;await refresh();}};
 
 $('detect-run').onclick=async()=>{try{
@@ -436,10 +439,76 @@ function storePreference(key, value) {
 function readPreference(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (_) { return fallback; }
 }
+function updateSourceVisibility() {
+  const fileVideo=workspaceMode==='photo'&&!!currentStatus?.video_file;
+  for(const element of document.querySelectorAll('[data-video-only]')) element.hidden=workspaceMode!=='video'&&!fileVideo;
+  for(const element of document.querySelectorAll('[data-camera-only]')) element.hidden=workspaceMode!=='video';
+  for(const element of document.querySelectorAll('[data-photo-only]')) element.hidden=workspaceMode!=='photo';
+  $('file-player').hidden=!fileVideo;
+}
+function formatTime(seconds, precise=false) {
+  const whole=Math.max(0,Math.floor(seconds||0));
+  const minutes=String(Math.floor(whole/60)).padStart(2,'0'), rest=String(whole%60).padStart(2,'0');
+  return `${minutes}:${rest}`+(precise?`.${Math.floor((seconds-whole)*10+0.000001)}`:'');
+}
+let playerChanging=false, timelineEditing=false, playerState=null, playerPolling=false, playerRevision=0;
+function renderPlayer(media) {
+  playerState=media||null;
+  if(!media||workspaceMode!=='photo')return;
+  const seek=$('video-seek');
+  seek.max=Math.max(0,media.frames-1);
+  if(!timelineEditing&&!playerChanging)seek.value=media.frame;
+  if(!timelineEditing)$('video-time').textContent=`${formatTime(media.position,true)} / ${formatTime(media.duration)} · ${media.frame+1}/${media.frames}`;
+  const busy=!!currentStatus?.busy;
+  for(const id of ['video-seek','video-previous','video-next','video-stop']) $(id).disabled=busy||playerChanging;
+  $('video-previous').disabled ||= media.frame===0;
+  $('video-next').disabled ||= media.frame>=media.frames-1;
+  $('video-play').textContent=media.playing?'‖':'▶';
+  $('video-play').title=media.playing?'Пауза':'Воспроизведение';
+  $('video-play').setAttribute('aria-label',$('video-play').title);
+  $('video-play').disabled=playerChanging||(!media.playing&&media.frame>=media.frames-1&&busy);
+  $('video-rate').value=String(media.rate);
+  $('video-rate').disabled=playerChanging;
+}
+async function refreshAfterAction() {
+  while(polling)await new Promise(resolve=>setTimeout(resolve,20));
+  await refresh();
+}
+async function playerCommand(action,value={}) {
+  if(playerChanging)return;
+  playerChanging=true;
+  playerRevision++;
+  try {
+    $('error').textContent='';
+    if(action!=='rate') {showFocus=false;showDetection=true;}
+    await api('video/control/'+action,value);
+    // An outstanding status poll must not restore the previous snapshot after a seek.
+    await refreshAfterAction();
+  }catch(e){$('error').textContent=e.message;}
+  finally{playerChanging=false;timelineEditing=false;renderPlayer(currentStatus?.video_file);}
+}
+$('video-play').onclick=()=>playerCommand(playerState?.playing?'pause':'play');
+for(const action of ['previous','next','stop']) $('video-'+action).onclick=()=>playerCommand(action);
+$('video-rate').onchange=()=>playerCommand('rate',{rate:Number($('video-rate').value)});
+$('video-seek').oninput=()=>{timelineEditing=true;const media=playerState;if(media)$('video-time').textContent=`${formatTime(Number($('video-seek').value)/media.fps,true)} / ${formatTime(media.duration)}`;};
+$('video-seek').onchange=()=>playerCommand('seek',{frame:Number($('video-seek').value)});
+$('video-seek').onblur=()=>{if(!playerChanging)timelineEditing=false;};
+async function pollPlayer() {
+  if(!currentStatus?.video_file||playerChanging||playerPolling||modeSwitching||photoUploading)return;
+  playerPolling=true;
+  const revision=playerRevision;
+  try {
+    const media=await api('video/state');
+    if(!media||revision!==playerRevision||media.id!==currentStatus?.video_file?.id||playerChanging||modeSwitching||photoUploading)return;
+    const changed=playerState?.playing!==media.playing;
+    renderPlayer(media);
+    if(changed)await refreshAfterAction();
+  }catch(_) { /* The normal status refresh reports errors. */ }
+  finally{playerPolling=false;}
+}
 function setMode(mode) {
   workspaceMode=mode;
-  for(const element of document.querySelectorAll('[data-video-only]')) element.hidden=mode!=='video';
-  for(const element of document.querySelectorAll('[data-photo-only]')) element.hidden=mode!=='photo';
+  updateSourceVisibility();
   $('mode-photo').setAttribute('aria-pressed',String(mode==='photo'));
   $('mode-video').setAttribute('aria-pressed',String(mode==='video'));
   storePreference('visionlab.workspace-mode',mode);
@@ -452,6 +521,7 @@ async function switchMode(mode) {
     if(s.busy)throw Error('Дождитесь завершения запроса');
     if(mode==='photo'&&s.camera_active)await api('control/camera-off',{});
     if(mode==='video'&&s.static_image)await api('image/clear',{});
+    if(mode==='video'&&s.video_file)await api('video/clear',{});
     showFocus=false;showDetection=true;setMode(mode);
     // Wait for any earlier status poll before applying the new source state.
     while(polling)await new Promise(resolve=>setTimeout(resolve,20));
@@ -460,7 +530,7 @@ async function switchMode(mode) {
 }
 $('mode-photo').onclick=()=>switchMode('photo');
 $('mode-video').onclick=()=>switchMode('video');
-$('photo-clear').onclick=async()=>{try{await api('image/clear',{});photoName='';showFocus=false;await refresh();}catch(e){$('error').textContent=e.message;}};
+$('photo-clear').onclick=async()=>{try{await api(currentStatus?.video_file?'video/clear':'image/clear',{});photoName='';showFocus=false;await refreshAfterAction();}catch(e){$('error').textContent=e.message;}};
 $('detector-power').onclick=async()=>{try{$('error').textContent='';await api('control/'+$('detector-power').dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('detect-auto').onclick=async()=>{try{
   if(currentStatus?.detector_auto)await api('detect/auto/stop',{});
@@ -573,4 +643,4 @@ const savedWidths=readPreference('visionlab.split-widths',null);
 if(Array.isArray(savedWidths)&&savedWidths.length===2&&savedWidths.every(Number.isFinite))applyWidths(...savedWidths,false);
 window.addEventListener('resize',()=>{const widths=readPreference('visionlab.split-widths',null);if(Array.isArray(widths)&&widths.length===2&&widths.every(Number.isFinite))applyWidths(...widths,false);});
 setMode(readPreference('visionlab.workspace-mode','video')==='photo'?'photo':'video');
-initializePanels();initializeSettingsPanels();refresh();setInterval(refresh,1000);
+initializePanels();initializeSettingsPanels();refresh();setInterval(refresh,1000);setInterval(pollPlayer,200);

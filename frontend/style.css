@@ -180,3 +180,12 @@ main [hidden] { display: none !important; }
 #detection-overlay rect.selected,#detection-overlay rect:hover,#detection-overlay rect:focus { stroke-width:4px; outline:none; }
 #detection-overlay text { pointer-events:none; font-size:12px; paint-order:stroke; stroke:#080c12; stroke-width:3px; }
 #detection-tooltip { position:absolute; pointer-events:none; z-index:2; white-space:pre-line; background:#18222fef; border:1px solid #6b849f; padding:8px; border-radius:5px; font-size:12px; max-width:95%; }
+
+/* Compact transport controls appear only for a loaded video file. */
+#file-player { flex:none; margin-top:6px; }
+.player-timeline { display:flex; align-items:center; gap:8px; }
+.player-timeline input { flex:1; min-width:0; padding:0; margin:0; cursor:pointer; }
+.player-timeline small { white-space:nowrap; font-variant-numeric:tabular-nums; }
+.player-buttons { justify-content:center; }
+.player-buttons button { flex:0 0 auto; min-width:40px; }
+.player-buttons select { width:auto; margin:0; }

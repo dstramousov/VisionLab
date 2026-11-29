@@ -9,7 +9,8 @@ import sqlite3
 import subprocess
 import threading
 import time
-from contextlib import asynccontextmanager
+import tempfile
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from backend.grounding import parse_box
@@ -29,6 +31,7 @@ from backend.detection import DetectionRequest, DetectorSchedule, validate_detec
 from backend.generation import GenerationProfile, default_profile, repeated_suffix
 from backend.attention import crop_region, restore_box, overlap
 from backend.tracking import pixel_box, create_tracker
+from backend.video import MAX_VIDEO_BYTES, VideoCommand, VideoPlayback
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
@@ -138,6 +141,7 @@ class Lab:
         self.camera_stop = threading.Event()
         self.shutdown = threading.Event()
         self.static_image = False
+        self.video_file: VideoPlayback | None = None
         self.photo_size: tuple[int, int] | None = None
         self.detection = None
         self.detection_frame = None
@@ -211,6 +215,7 @@ class Lab:
                 return
             if self.busy:
                 raise RuntimeError("Дождитесь завершения запроса")
+            self.close_video()
             self.static_image = False
             self.detector_auto = None
             self.frame = None
@@ -226,52 +231,159 @@ class Lab:
             self.camera_thread = threading.Thread(target=self.capture, args=(settings,), daemon=True)
             self.camera_thread.start()
 
-    def capture(self, settings: Settings) -> None:
-        cap = cv2.VideoCapture(settings.camera, cv2.CAP_V4L2)
+    def reset_source_history(self) -> None:
+        """Invalidate spatial and temporal results after a source discontinuity."""
+        self.orientation_epoch += 1
+        self.clear_detection()
+        self.reset_tracking()
+        self.focus = self.focus_frame = self.previous_frame = None
+        self.change_score = 0
+        self.auto = False
+        self.detector_next = 0.0
+
+    def close_video(self) -> None:
+        """Close only the owned file source while holding the state lock."""
+        if self.video_file is None:
+            return
+        playback, self.video_file = self.video_file, None
+        self.reset_source_history()
+        self.detector_auto = None
+        self.frame = None
+        self.fps = 0
+        playback.close()
+
+    def publish_video_frame(self, image: np.ndarray) -> None:
+        """Publish a clean paused or newly positioned video frame."""
+        ok, encoded = cv2.imencode('.jpg', image)
+        if not ok:
+            raise RuntimeError('Не удалось подготовить кадр видео')
+        self.frame = encoded.tobytes()
+        self.frame_time = datetime.now().astimezone().isoformat(timespec='milliseconds')
+
+    def load_video(self, playback: VideoPlayback) -> None:
+        """Install an already validated file and start its paused source worker."""
+        with self.lock:
+            if self.busy or (self.camera_thread and self.camera_thread.is_alive()):
+                raise RuntimeError('Остановите камеру и дождитесь завершения запроса')
+            ok, encoded = cv2.imencode('.jpg', playback.image)
+            if not ok:
+                raise RuntimeError('Не удалось подготовить первый кадр видео')
+            self.close_video()
+            self.reset_source_history()
+            self.detector_auto = None
+            self.static_image = False
+            self.photo_size = None
+            self.video_file = playback
+            self.camera_stop.clear()
+            self.frame = encoded.tobytes()
+            self.frame_time = datetime.now().astimezone().isoformat(timespec='milliseconds')
+            self.fps = 0
+            self.error = ''
+            threading.Thread(target=self.capture, args=(self.settings.model_copy(), playback), daemon=True).start()
+
+    def video_control(self, action: str, value: VideoCommand) -> None:
+        """Apply playback commands; seek/step/stop pause and invalidate old results."""
+        with self.lock:
+            playback = self.video_file
+            if playback is None:
+                raise RuntimeError('Сначала загрузите видео')
+            if action == 'pause':
+                playback.playing = False
+                self.fps = 0
+                self.clear_detection()
+                return
+            if action == 'rate':
+                playback.rate = value.rate
+                playback.next_at = time.monotonic()
+                return
+            if action == 'play' and playback.index < playback.count - 1:
+                self.clear_detection()
+                self.detector_next = 0.0
+                playback.next_at = time.monotonic() + 1 / (playback.fps * playback.rate)
+                playback.playing = True
+                return
+            if action not in ('seek', 'next', 'previous', 'stop', 'play'):
+                raise RuntimeError('Неизвестная команда проигрывателя')
+            if self.busy:
+                raise RuntimeError('Дождитесь завершения запроса модели')
+            target = {'stop': 0, 'play': 0, 'seek': value.frame,
+                      'next': playback.index + 1, 'previous': playback.index - 1}[action]
+            image = playback.seek(target)
+            self.reset_source_history()
+            self.fps = 0
+            self.publish_video_frame(image)
+            if action == 'play' and playback.count > 1:
+                playback.next_at = time.monotonic()
+                playback.playing = True
+
+    def capture(self, settings: Settings, playback: VideoPlayback | None = None) -> None:
+        """Feed camera or paced file frames through the existing tracking pipeline."""
+        cap = None
         try:
-            if not cap.isOpened():
-                raise RuntimeError('Не удалось открыть камеру')
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'YUYV'))
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, settings.width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, settings.height)
-            cap.set(cv2.CAP_PROP_FPS, settings.fps)
+            if playback is None:
+                cap = cv2.VideoCapture(settings.camera, cv2.CAP_V4L2)
+                if not cap.isOpened():
+                    raise RuntimeError('Не удалось открыть камеру')
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'YUYV'))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, settings.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, settings.height)
+                cap.set(cv2.CAP_PROP_FPS, settings.fps)
             count, start = 0, time.monotonic()
             tracker = None
             tracker_epoch = -1
             last_history = 0.0
-            while not self.camera_stop.is_set():
-                ok, image = cap.read()
-                if not ok:
-                    raise RuntimeError('Ошибка захвата кадра')
-                with self.lock:
-                    epoch = self.orientation_epoch
-                    mirror = self.settings.mirror
-                    vertical = self.settings.vertical_flip
-                if mirror or vertical:
-                    image = cv2.flip(image, -1 if mirror and vertical else 1 if mirror else 0)
-                ok, encoded = cv2.imencode('.jpg', image)
-                if not ok:
-                    continue
-                count += 1
-                now = time.monotonic()
-                with self.lock:
-                    if self.camera_stop.is_set():
-                        break
-                    if epoch != self.orientation_epoch:
+            while not self.camera_stop.is_set() and not self.shutdown.is_set():
+                if playback is not None and self.shutdown.wait(0.005):
+                    break
+                # A file decoder and its published position change atomically.
+                with self.lock if playback is not None else nullcontext():
+                    if playback is not None:
+                        if self.video_file is not playback:
+                            break
+                        try:
+                            image = playback.advance(time.monotonic())
+                        except RuntimeError as exc:
+                            self.error = str(exc)
+                            self.fps = 0
+                            continue
+                        if image is None:
+                            if not playback.playing:
+                                self.fps = 0
+                                count, start = 0, time.monotonic()
+                            continue
+                    else:
+                        ok, image = cap.read()
+                        if not ok:
+                            raise RuntimeError('Ошибка захвата кадра')
+                    with self.lock:
+                        epoch = self.orientation_epoch
+                        mirror = playback is None and self.settings.mirror
+                        vertical = playback is None and self.settings.vertical_flip
+                    if mirror or vertical:
+                        image = cv2.flip(image, -1 if mirror and vertical else 1 if mirror else 0)
+                    ok, encoded = cv2.imencode('.jpg', image)
+                    if not ok:
                         continue
-                    self.frame = encoded.tobytes()
-                    if now - last_history >= 0.25:
-                        self.history.append((now, self.frame))
-                        last_history = now
-                    track_epoch = self.track_epoch
-                    job = self.track_job
-                    self.track_job = None
-                    tracking = self.tracking
-                    replay = list(self.history) if job else []
-                    self.frame_time = datetime.now().astimezone().isoformat(timespec='milliseconds')
-                    if now - start >= 1:
-                        self.fps = count / (now - start)
-                        count, start = 0, now
+                    count += 1
+                    now = time.monotonic()
+                    with self.lock:
+                        if self.camera_stop.is_set():
+                            break
+                        if epoch != self.orientation_epoch:
+                            continue
+                        self.frame = encoded.tobytes()
+                        if now - last_history >= 0.25:
+                            self.history.append((now, self.frame))
+                            last_history = now
+                        track_epoch = self.track_epoch
+                        job = self.track_job
+                        self.track_job = None
+                        tracking = self.tracking
+                        replay = list(self.history) if job else []
+                        self.frame_time = datetime.now().astimezone().isoformat(timespec='milliseconds')
+                        if now - start >= 1:
+                            self.fps = count / (now - start)
+                            count, start = 0, now
                 if tracker_epoch != track_epoch:
                     tracker = None
                     tracker_epoch = track_epoch
@@ -332,21 +444,28 @@ class Lab:
         except Exception as exc:
             LOG.exception('Capture failed')
             with self.lock:
-                self.error = str(exc)
+                if playback is None or self.video_file is playback:
+                    self.error = str(exc)
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
             with self.lock:
-                self.frame = None
-                self.detector_auto = None
-                self.clear_detection()
-                self.fps = 0
-                self.auto = False
-                self.reset_tracking()
-                self.focus = None
-                self.focus_frame = None
+                if playback is not None:
+                    if self.video_file is playback:
+                        self.close_video()
+                else:
+                    self.frame = None
+                    self.detector_auto = None
+                    self.clear_detection()
+                    self.fps = 0
+                    self.auto = False
+                    self.reset_tracking()
+                    self.focus = None
+                    self.focus_frame = None
 
     def camera_off(self) -> None:
         with self.lock:
+            self.close_video()
             self.auto = False
             self.detector_auto = None
             self.static_image = False
@@ -469,8 +588,8 @@ class Lab:
         with self.lock:
             if kind in ('focus', 'track', 'refine', 'verify') and not MODELS[self.settings.model_id].grounding:
                 raise RuntimeError('Локализация этой модели пока не поддерживается')
-            if self.static_image and kind in ('track', 'verify', 'auto'):
-                raise RuntimeError('Для этой операции требуется живая камера')
+            if (self.static_image or (self.video_file is not None and not self.video_file.playing)) and kind in ('track', 'verify', 'auto'):
+                raise RuntimeError('Для этой операции требуется камера или воспроизводимое видео')
             if kind in ('focus', 'track', 'refine') and self.auto:
                 raise RuntimeError('Остановите автоанализ перед поиском объекта')
             if self.busy:
@@ -685,10 +804,11 @@ class Lab:
             frame, stamp = self.frame, self.frame_time
             revision = self.detection_revision
             settings = self.settings.model_copy(deep=True)
-        threading.Thread(target=self.detect, args=(value, frame, stamp, revision, settings), daemon=True).start()
+            media = self.video_file.state() if self.video_file else None
+        threading.Thread(target=self.detect, args=(value, frame, stamp, revision, settings, media), daemon=True).start()
 
     def detect(self, value: DetectionRequest, frame: bytes, stamp: str, revision: int,
-               settings: Settings) -> None:
+               settings: Settings, media: dict[str, Any] | None = None) -> None:
         """Run detection and publish counts plus the unmodified source frame."""
         start = time.monotonic()
         try:
@@ -705,6 +825,9 @@ class Lab:
             event = {'captured': stamp, 'kind': 'detection', 'question': ', '.join(value.classes),
                      'answer': answer, 'seconds': round(elapsed, 2), 'model_id': 'yoloe',
                      'detections': items, 'confidence': value.confidence, 'device': packet.get('device', '?')}
+            if media is not None:
+                event['video_frame'] = media['frame']
+                event['video_position'] = media['position']
             with self.lock:
                 if revision != self.detection_revision:
                     return
@@ -845,8 +968,8 @@ class Lab:
             self.reset_tracking()
             return 'Фокус снят, отслеживание остановлено.'
         if action == 'auto_on':
-            if self.static_image:
-                raise RuntimeError('Для автоанализа нужна камера')
+            if self.static_image or (self.video_file and not self.video_file.playing):
+                raise RuntimeError('Для автоанализа нужна камера или воспроизводимое видео')
             if self.tracking:
                 raise RuntimeError('Сначала остановите отслеживание')
             self.previous_frame = None
@@ -880,6 +1003,8 @@ class Lab:
         next_at = 0.0
         while not self.shutdown.wait(0.2):
             with self.lock:
+                if self.video_file is not None and not self.video_file.playing:
+                    continue
                 if (self.detector_auto and not self.detector_busy and self.frame
                         and not self.static_image and time.monotonic() >= self.detector_next):
                     try:
@@ -939,7 +1064,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.19', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.20', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -961,7 +1086,7 @@ def status() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError, IndexError):
         gpu = '—'
     with lab.lock:
-        return {'camera': lab.frame is not None and not lab.static_image, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
+        return {'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
 
 
 @app.post('/api/settings')
@@ -984,7 +1109,7 @@ def settings(value: Settings) -> dict[str, bool]:
         temp = DATA / 'settings.tmp'
         temp.write_text(value.model_dump_json(indent=2))
         temp.replace(DATA / 'settings.json')
-        if not lab.static_image and (old.mirror, old.vertical_flip) != (value.mirror, value.vertical_flip):
+        if not lab.static_image and lab.video_file is None and (old.mirror, old.vertical_flip) != (value.mirror, value.vertical_flip):
             lab.orientation_epoch += 1
             lab.clear_detection()
             lab.previous_frame = None
@@ -1022,8 +1147,8 @@ def control(action: str) -> dict[str, bool]:
             lab.detector_off()
         elif action == 'auto-on':
             with lab.lock:
-                if lab.static_image or not lab.frame or not lab.ready():
-                    raise RuntimeError('Включите камеру и модель')
+                if lab.static_image or (lab.video_file and not lab.video_file.playing) or not lab.frame or not lab.ready():
+                    raise RuntimeError('Включите камеру или видео и модель')
                 if lab.tracking:
                     raise RuntimeError('Снимите фокус перед автоанализом')
                 lab.previous_frame = None
@@ -1055,7 +1180,7 @@ def detector_auto(value: DetectorSchedule) -> dict[str, bool]:
     """Enable periodic sampling only for an active video source."""
     with lab.lock:
         if lab.static_image or not lab.frame or not lab.detector_ready():
-            raise HTTPException(409, 'Для автодетекции нужны камера и готовый YOLOE')
+            raise HTTPException(409, 'Для автодетекции нужны видеопоток и готовый YOLOE')
         lab.detector_auto = value
         lab.detector_next = 0.0
     return {'ok': True}
@@ -1217,6 +1342,7 @@ async def upload_image(request: Request) -> dict[str, bool]:
     with lab.lock:
         if lab.busy or (lab.camera_thread and lab.camera_thread.is_alive()):
             raise HTTPException(409, 'Остановите камеру и дождитесь завершения запроса')
+        lab.close_video()
         lab.orientation_epoch += 1
         lab.clear_detection()
         lab.reset_tracking()
@@ -1259,20 +1385,100 @@ def current_image() -> Response:
                     headers={'Cache-Control': 'no-store'})
 
 
+@app.post('/api/video')
+async def upload_video(request: Request, name: str = 'video.mp4') -> dict[str, bool]:
+    """Stream a bounded MP4 into a private temporary file and validate decoding."""
+    if not name.lower().endswith('.mp4') or len(name) > 255:
+        raise HTTPException(415, 'Требуется файл MP4')
+    DATA.mkdir(mode=0o700, exist_ok=True)
+    path = None
+    playback = None
+    installed = False
+    try:
+        with tempfile.NamedTemporaryFile(dir=DATA, prefix='video-', suffix='.mp4', delete=False) as target:
+            path = Path(target.name)
+            size = 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_VIDEO_BYTES:
+                    raise HTTPException(413, 'Видео больше 256 МиБ')
+                target.write(chunk)
+        with path.open('rb') as source:
+            if source.read(8)[4:] != b'ftyp':
+                raise HTTPException(415, 'Требуется контейнер MP4')
+        playback = await run_in_threadpool(VideoPlayback, path, Path(name).name)
+        await run_in_threadpool(lab.load_video, playback)
+        installed = True
+        return {'ok': True}
+    except (ValueError, cv2.error) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    finally:
+        if not installed:
+            if playback is not None:
+                playback.close()
+            elif path is not None:
+                path.unlink(missing_ok=True)
+
+
+@app.post('/api/video/clear')
+def clear_video() -> dict[str, bool]:
+    """Remove the file source without stopping inference engines or the camera."""
+    with lab.lock:
+        if lab.busy:
+            raise HTTPException(409, 'Дождитесь завершения запроса')
+        lab.close_video()
+    return {'ok': True}
+
+
+@app.post('/api/video/control/{action}')
+def video_control(action: str, value: VideoCommand) -> dict[str, bool]:
+    """Play, pause, stop, seek, step or change the playback rate."""
+    try:
+        lab.video_control(action, value)
+    except (RuntimeError, cv2.error) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {'ok': True}
+
+
+@app.get('/api/video/state')
+def video_state() -> dict[str, Any] | None:
+    """Return lightweight playback state without polling GPU or model processes."""
+    with lab.lock:
+        return lab.video_file.state() if lab.video_file else None
+
+
+@app.get('/api/video/frame')
+def video_frame(id: str, frame: int) -> Response:
+    """Return only the exact current file frame requested by the paused UI."""
+    with lab.lock:
+        media = lab.video_file
+        image = lab.frame if media and media.id == id and media.index == frame else None
+    return Response(image or b'', media_type='image/jpeg', status_code=200 if image else 404,
+                    headers={'Cache-Control': 'no-store'})
+
+
 @app.get('/api/stream')
-def stream() -> StreamingResponse:
+def stream(file: str | None = None) -> StreamingResponse:
     async def frames():
         import asyncio
+        with lab.lock:
+            playback = lab.video_file
+            if file is not None and (playback is None or playback.id != file):
+                return
+        previous = None
         while not lab.shutdown.is_set():
             with lab.lock:
                 frame = lab.track_frame if lab.tracking and lab.track_frame else lab.frame
-                active = (not lab.camera_stop.is_set() and not lab.static_image
-                          and lab.camera_thread is not None and lab.camera_thread.is_alive())
+                active = (lab.video_file is playback and not lab.camera_stop.is_set() and not lab.static_image
+                          and (playback is not None or (lab.camera_thread is not None and lab.camera_thread.is_alive())))
             if not active:
                 break
-            if frame:
+            if frame and (playback is None or frame is not previous):
+                previous = frame
                 yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame + b'\r\n'
-            await asyncio.sleep(1 / 30)
+            await asyncio.sleep(1 / 60 if playback is not None else 1 / 30)
     return StreamingResponse(frames(), media_type='multipart/x-mixed-replace; boundary=frame')
 
 

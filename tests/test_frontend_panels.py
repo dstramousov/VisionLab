@@ -65,7 +65,32 @@ class PanelTest(unittest.TestCase):
                     }}
                     if (path === '/api/image' && options?.method === 'POST') {{
                         testStatus.static_image = testStatus.source_ready = true;
+                        testStatus.video_file = null;
                         testStatus.photo_size = [400, 200];
+                    }}
+                    if (path.startsWith('/api/video?name=') && options?.method === 'POST') {{
+                        testStatus.static_image = false;
+                        testStatus.source_ready = true;
+                        testStatus.video_file = {{id:'movie',name:'test.mp4',frames:100,frame:0,
+                            fps:10,position:0,duration:10,playing:false,rate:1,size:[400,200],working_size:[400,200]}};
+                    }}
+                    if (path === '/api/video/clear') {{
+                        testStatus.video_file = null;
+                        testStatus.source_ready = false;
+                        testStatus.detection = null;
+                    }}
+                    if (path.startsWith('/api/video/control/')) {{
+                        const action = path.split('/').at(-1), value = JSON.parse(options.body);
+                        const media = testStatus.video_file;
+                        if(action==='play')media.playing=true;
+                        if(action==='pause')media.playing=false;
+                        if(action==='rate')media.rate=value.rate;
+                        if(['seek','next','previous','stop'].includes(action)){{
+                            media.playing=false;
+                            media.frame=action==='seek'?value.frame:action==='next'?media.frame+1:action==='previous'?media.frame-1:0;
+                            media.position=media.frame/media.fps;
+                            testStatus.detection=null;
+                        }}
                     }}
                     if (path === '/api/control/camera-off') {{
                         testStatus.camera = testStatus.camera_active = testStatus.source_ready = false;
@@ -360,7 +385,7 @@ class PanelTest(unittest.TestCase):
             page.click('#cam')
             page.wait_for_function("document.getElementById('source-indicator').textContent === 'LIVE'")
             page.click('#mode-photo')
-            page.wait_for_function("document.getElementById('source-indicator').textContent === 'Нет фото'")
+            page.wait_for_function("document.getElementById('source-indicator').textContent === 'Нет файла'")
             with page.expect_file_chooser() as chooser:
                 page.click('#photo-pick')
             chooser.value.set_files({'name': 'test-source.jpg', 'mimeType': 'image/jpeg', 'buffer': jpg})
@@ -370,8 +395,38 @@ class PanelTest(unittest.TestCase):
             self.assertTrue(page.locator('#question button').is_enabled())
             self.assertFalse(page.locator('#cam').is_visible())
             page.click('#photo-clear')
-            page.wait_for_function("document.getElementById('source-indicator').textContent === 'Нет фото'")
+            page.wait_for_function("document.getElementById('source-indicator').textContent === 'Нет файла'")
             self.assertTrue(page.locator('#photo-clear').is_disabled())
+            # The same file picker selects MP4. Transport controls never appear for a photo or camera.
+            self.assertFalse(page.locator('#file-player').is_visible())
+            self.assertEqual(page.locator('#mode-photo').inner_text(), 'Фото / Видео')
+            self.assertEqual(page.locator('#mode-video').inner_text(), 'Live Cam')
+            with page.expect_file_chooser() as chooser:
+                page.click('#photo-pick')
+            chooser.value.set_files({'name': 'test.mp4', 'mimeType': 'video/mp4', 'buffer': b'test'})
+            page.wait_for_function("document.getElementById('photo-name').textContent.includes('test.mp4')")
+            self.assertTrue(page.locator('#file-player').is_visible())
+            self.assertFalse(page.locator('#cam').is_visible())
+            self.assertTrue(page.locator('#question button').is_enabled())
+            self.assertIn('00:00.0 / 00:10', page.locator('#video-time').inner_text())
+            self.assertIn('/api/video/frame?id=movie&frame=0', page.locator('#video').get_attribute('src'))
+            page.click('#video-play')
+            page.wait_for_function("document.getElementById('video-play').title==='Пауза'")
+            self.assertIn('/api/stream?file=movie', page.locator('#video').get_attribute('src'))
+            page.click('#video-play')
+            page.wait_for_function("document.getElementById('video-play').title==='Воспроизведение'")
+            page.click('#video-next')
+            page.wait_for_function("document.getElementById('video-seek').value==='1'")
+            self.assertIn('frame=1', page.locator('#video').get_attribute('src'))
+            page.evaluate("const slider=document.getElementById('video-seek'); slider.value=40; slider.dispatchEvent(new Event('input')); slider.dispatchEvent(new Event('change'));")
+            page.wait_for_function("testStatus.video_file.frame===40 && !playerChanging")
+            self.assertIn('frame=40', page.locator('#video').get_attribute('src'))
+            page.click('#video-stop')
+            page.wait_for_function("document.getElementById('video-seek').value==='0' && !playerChanging")
+            page.click('#mode-video')
+            page.wait_for_function("testStatus.video_file===null && document.getElementById('mode-video').getAttribute('aria-pressed')==='true'")
+            self.assertFalse(page.locator('#file-player').is_visible())
+            self.assertTrue(page.locator('#cam').is_visible())
             # Header status is visible even while its section is collapsed.
             page.evaluate("setSettingsPanels([], false)")
             page.evaluate("""async () => {

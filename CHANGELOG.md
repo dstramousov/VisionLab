@@ -111,3 +111,10 @@
 - Bypass routing for common image descriptions; recover recognized visual questions from invalid or incomplete router output using the original image question only.
 - Keep strict command validation and reject failed control requests.
 - Restore YOLOE in the detector section title and document the dialogue fallback.
+
+## v0.0.20
+
+- Photo / Video and Live Cam source tabs; MP4 up to 256 MiB via the existing file picker.
+- Silent frame-based playback controls and shared current-frame API for detector, language model and tracking.
+- Detector snapshots identify their source video frame; seeking clears stale results. No automatic requests on paused video.
+- Video timing uses nominal FPS; overlay view shows exact sampled detector frames, not interpolated live boxes.

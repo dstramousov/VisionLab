@@ -116,3 +116,10 @@ Initial control and observation panel.
 - Bypass routing for common image descriptions; recover recognized visual questions from invalid or incomplete router output using the original image question only.
 - Keep strict command validation and reject failed control requests.
 - Restore YOLOE in the detector section title and document the dialogue fallback.
+
+## v0.0.19 -> v0.0.20
+
+- Unify photo and MP4 file sources under one workspace tab; keep Live Cam separate.
+- Add local frame-based video playback, pause, stop, seeking, frame steps and playback rate.
+- Reuse the existing inference and tracking paths; invalidate stale results on media discontinuities and pause automatic sampling while playback is paused.
+- Preserve independent detector/model lifecycles, clean snapshot overlays and existing settings; add file API and regression tests.

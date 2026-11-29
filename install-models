@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+python3 -m venv .venv-models
+.venv-models/bin/python -m pip install 'torch==2.6.0' 'torchvision==0.21.0' --index-url https://download.pytorch.org/whl/cu124
+.venv-models/bin/python -m pip install 'ultralytics==8.3.200' 'numpy>=1.26,<2' 'pydantic>=2,<3' 'git+https://github.com/ultralytics/CLIP.git'
+.venv-models/bin/python -m pip check
+mkdir -p data/detector-cache
+if [[ ! -s data/detector-cache/mobileclip_blt.ts ]]; then
+  curl -fL --retry 3 https://github.com/ultralytics/assets/releases/download/v8.3.0/mobileclip_blt.ts -o data/detector-cache/mobileclip_blt.ts.part
+  mv data/detector-cache/mobileclip_blt.ts.part data/detector-cache/mobileclip_blt.ts
+fi

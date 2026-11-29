@@ -15,12 +15,12 @@ function loadSettings(s) {
   $('model_id').value=s.settings.model_id;
   $('camera').replaceChildren(...[...new Set([s.settings.camera,...s.devices])].map(v=>new Option(v,v)));
   $('camera').value=s.settings.camera; $('resolution').value=`${s.settings.width}x${s.settings.height}`;
-  for(const k of ['fps','interval','prompt','max_tokens','temperature','change_threshold']) $(k).value=s.settings[k];
+  for(const k of ['fps','interval','prompt','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
   for(const k of ['save_observations','save_frames','changes_only','mirror','vertical_flip']) $(k).checked=s.settings[k];
 }
 async function save() {
   const [width,height]=$('resolution').value.split('x').map(Number);
-  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),prompt:$('prompt').value,save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
+  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),prompt:$('prompt').value,save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
 }
 // Panel preference is browser-local; neither switch changes the backend session.
 const panelStorageKey = 'visionlab.right-panel';
@@ -189,7 +189,51 @@ function countObservations(events) {
 }
 
 const renderedFeeds = new Map();
-function renderEvents(events) {
+let dialogueEvents = [];
+let clearingDialogue = false;
+let dialogueBusy = false;
+let dialogueRevision = 0;
+
+function updateChatTools() {
+  $('chat-copy').disabled = !dialogueEvents.length || clearingDialogue;
+  $('chat-bottom').disabled = !dialogueEvents.length;
+  $('chat-clear').disabled = !dialogueEvents.length || clearingDialogue || dialogueBusy || dialogueEvents.some(e => e.pending);
+}
+
+function dialogueText(items) {
+  return items.map(e => {
+    const meta = [e.captured, e.model_id, e.seconds == null ? '' : `${e.seconds} сек.`,
+      e.tokens_per_second == null ? '' : `${Number(e.tokens_per_second).toFixed(1)} ток/с`].filter(Boolean).join(' · ');
+    return `Вы: ${e.question || ''}\nМодель${meta ? ' [' + meta + ']' : ''}: ${e.answer || ''}`;
+  }).join('\n\n');
+}
+
+$('chat-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(dialogueText(dialogueEvents));
+    $('error').textContent = 'Диалог скопирован';
+  } catch (_) { $('error').textContent = 'Не удалось скопировать диалог'; }
+};
+$('chat-bottom').onclick = followNewQuestion;
+$('chat-clear').onclick = async () => {
+  if (clearingDialogue) return;
+  clearingDialogue = true;
+  dialogueRevision++;
+  updateChatTools();
+  try {
+    await api('dialog/clear', {});
+    dialogueRevision++;
+    // Do not resurrect stale results from a poll already in flight.
+    renderEvents(JSON.parse(previousEvents || '[]').filter(e => e.kind !== 'question'), true);
+    followNewQuestion();
+    $('error').textContent = '';
+  } catch (e) { $('error').textContent = e.message; }
+  finally { clearingDialogue = false; updateChatTools(); await refresh(); }
+};
+function renderEvents(events, force = false) {
+  if (clearingDialogue && !force) return;
+  dialogueEvents = events.filter(e => e.kind === 'question');
+  updateChatTools();
   const key = JSON.stringify(events);
   if (key === previousEvents) return;
   previousEvents = key;
@@ -266,14 +310,17 @@ function renderFocus(s) {
 }
 async function refresh() {
   if(polling)return; polling=true;
+  const revision = dialogueRevision;
   try {
     const s=await api('status'); if(!initialized){loadSettings(s);$('trajectory').checked=s.attention.trajectory;$('verify-interval').value=String(s.attention.verify_interval);initialized=true;}
     actionButton('cam',s.camera_active,'Включить камеру','Выключить камеру','camera-on','camera-off');
     actionButton('model',s.model_active,'Включить модель','Выключить модель','model-on','model-off');
     actionButton('auto',s.auto,'Начать анализ','Остановить анализ','auto-on','auto-off');
+    dialogueBusy = s.busy;
+    updateChatTools();
     $('observations-live').hidden = !s.auto;
-    $('auto').disabled=!s.auto&&(!s.camera||!s.model||s.tracking); $('snapshot').disabled=!s.source_ready||!s.model||s.busy;
-    $('question').querySelector('button').disabled=!s.source_ready||!s.model||s.busy;
+    $('auto').disabled=!s.auto&&(!s.camera||!s.model||s.tracking||s.settings.model_id==='yoloe'); $('snapshot').disabled=!s.source_ready||!s.model||s.busy||s.settings.model_id==='yoloe';
+    $('question').querySelector('button').disabled=!s.source_ready||!s.model||s.busy||s.settings.model_id==='yoloe';
     $('live').textContent=s.static_image?'ФОТО':s.camera?'LIVE':'OFF';$('placeholder').hidden=s.source_ready;
     const source=s.static_image?'/api/image?v='+photoRevision:s.camera?'/api/stream':'';
     if(source && $('video').getAttribute('src')!==source) $('video').src=source;
@@ -284,13 +331,27 @@ async function refresh() {
     $('photo-name').textContent=s.static_image?(photoName||'Фотография загружена'):'Фотография не загружена';
     $('source-title').textContent=s.static_image?'Тестовая фотография':'Живое изображение';
     const spec=s.models.find(m=>m.id===$('model_id').value);
-    $('model-info').textContent=spec?`${spec.engine} · контекст ${spec.context} · ${spec.grounding?'поиск экспериментальный':'описание / вопросы'}`:'';
+    const detectorMode=s.settings.model_id==='yoloe';
+    $('model-info').textContent=spec?`${spec.engine} · ${detectorMode?'детекция / подсчёт':(spec.grounding?'поиск экспериментальный':'описание / вопросы')+' · контекст '+spec.context}`:'';
+    for(const id of ['max_tokens','temperature','repeat_penalty','repeat_last_n','prompt']) $(id).disabled=detectorMode;
+    $('detector').hidden=!detectorMode;
+    $('detect-run').disabled=!detectorMode||!s.source_ready||!s.model||s.busy;
+    $('detect-clear').disabled=!s.detection;
+    $('detect-result').textContent=s.detection?Object.entries(s.detection.counts).map(([label,n])=>`${label}: ${n}`).join(' · ')+` | ${s.detection.seconds} сек. · ${s.detection.device}`:s.busy&&detectorMode?'Детекция…':'';
     if(s.last_time&&s.last_time!==lastStamp){lastStamp=s.last_time;$('last').src='/api/last?t='+Date.now();$('stamp').textContent=s.last_time;$('last-placeholder').hidden=true;}
     $('status').textContent=`Источник: ${s.static_image?'фото':s.camera?'камера':'выключен'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
     $('metrics').textContent=`FPS: ${s.fps}   ·   RAM свободно: ${s.ram} GiB   ·   VRAM занято / всего: ${s.gpu} MiB   ·   Анализ: ${s.busy?s.elapsed:s.duration} сек. · ток/с: ${s.tokens_per_second == null?'—':Number(s.tokens_per_second).toFixed(1)}`;
     if(s.error)$('error').textContent=s.error;
     renderFocus(s);
-    renderEvents(await api('events'));
+    const detection=s.detection;
+    $('detection-image').hidden=!detection;
+    if(detection){
+      const url='/api/detect/frame?r='+detection.revision;
+      if($('detection-image').getAttribute('src')!==url) $('detection-image').src=url;
+      $('video').hidden=true; $('focus-image').hidden=true; $('live').textContent='КАДР ДЕТЕКЦИИ';
+    }else $('detection-image').removeAttribute('src');
+    const events = await api('events');
+    if (revision === dialogueRevision) renderEvents(events);
   }catch(e){$('error').textContent=e.message;}finally{polling=false;}
 }
 for(const id of ['cam','model','auto','snapshot']) $(id).onclick=async()=>{try{$('error').textContent='';if(['camera-on','model-on','auto-on','snapshot'].includes($(id).dataset.action))await save();await api('control/'+$(id).dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
@@ -298,7 +359,7 @@ $('save').onclick=async()=>{try{await save();$('error').textContent='Настр�
 $('question').onsubmit=async e=>{
   e.preventDefault();
   const text = $('text').value.trim();
-  if (!text || $('question').querySelector('button').disabled) return;
+  if (!text || clearingDialogue || $('question').querySelector('button').disabled) return;
   followNewQuestion();
   try {
     await save();
@@ -321,4 +382,13 @@ $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isC
 
 $('photo-pick').onclick=()=>$('photo').click();
 $('photo').onchange=async()=>{try{const file=$('photo').files[0];if(!file)return;photoUploading=true;$('photo-pick').disabled=true;$('error').textContent='';const res=await fetch('/api/image',{method:'POST',body:file});if(!res.ok){const data=await res.json();throw Error(data.detail||res.status);}photoName=file.name;photoRevision=Date.now();showFocus=false;await refresh();}catch(e){$('error').textContent=e.message;}finally{photoUploading=false;$('photo').value='';await refresh();}};
-$('model_id').onchange=async()=>{try{await save();await refresh();}catch(e){$('error').textContent=e.message;initialized=false;await refresh();}};
+$('model_id').onchange=async()=>{try{await save();loadSettings(await api('status'));await refresh();}catch(e){$('error').textContent=e.message;initialized=false;await refresh();}};
+
+$('detect-run').onclick=async()=>{try{
+  const classes=$('detect-classes').value.split(',').map(s=>s.trim()).filter(Boolean);
+  if(!classes.length)throw Error('Укажите хотя бы один класс');
+  $('error').textContent='';
+  await api('detect',{classes,confidence:Number($('detect-confidence').value)});
+  await refresh();
+}catch(e){$('error').textContent=e.message;}};
+$('detect-clear').onclick=async()=>{try{await api('detect/clear',{});await refresh();}catch(e){$('error').textContent=e.message;}};

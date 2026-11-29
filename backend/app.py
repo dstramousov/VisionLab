@@ -4,6 +4,7 @@ from collections import deque
 import numpy as np
 import json
 import logging
+import os
 import sqlite3
 import subprocess
 import threading
@@ -23,7 +24,9 @@ from pydantic import BaseModel, Field
 
 from backend.grounding import parse_box
 from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question
-from backend.models import MODELS, catalog
+from backend.models import MODELS, catalog, NATIVE_MODELS
+from backend.detection import DetectionRequest, validate_detections, counts, annotate
+from backend.generation import GenerationProfile, default_profile, repeated_suffix
 from backend.attention import crop_region, restore_box, overlap
 from backend.tracking import pixel_box, create_tracker
 
@@ -66,7 +69,7 @@ def frame_difference(previous: bytes, current: bytes) -> float:
 class Settings(BaseModel):
     """Validated camera and observation settings."""
 
-    model_id: str = Field(default="qwen", pattern=r"^(qwen|smol256|smol500|smol22)$")
+    model_id: str = Field(default="qwen", pattern=r"^(qwen|smol500|yoloe)$")
     camera: str = Field(pattern=r'^/dev/video[0-9]+$')
     width: int = Field(ge=320, le=640)
     height: int = Field(ge=240, le=480)
@@ -77,6 +80,9 @@ class Settings(BaseModel):
     save_frames: bool = False
     max_tokens: int = Field(default=2048, ge=128, le=4096)
     temperature: float = Field(default=0.4, ge=0, le=2)
+    repeat_penalty: float = Field(default=1.0, ge=1, le=2)
+    repeat_last_n: int = Field(default=128, ge=0, le=1024)
+    generation_profiles: dict[str, GenerationProfile] = Field(default_factory=dict)
     mirror: bool = False
     vertical_flip: bool = False
     changes_only: bool = False
@@ -131,6 +137,9 @@ class Lab:
         self.camera_stop = threading.Event()
         self.shutdown = threading.Event()
         self.static_image = False
+        self.detection = None
+        self.detection_frame = None
+        self.detection_revision = 0
         self.tokens_per_second = None
         self.frame: bytes | None = None
         self.frame_time = ''
@@ -150,7 +159,12 @@ class Lab:
         local = DATA / 'settings.json'
         if local.exists():
             try:
-                self.settings = Settings.model_validate_json(local.read_text())
+                raw = json.loads(local.read_text())
+                if raw.get('model_id') not in MODELS:
+                    raw['model_id'] = 'qwen'
+                    profile = raw.get('generation_profiles', {}).get('qwen', default_profile('qwen').model_dump())
+                    raw.update(profile)
+                self.settings = Settings.model_validate(raw)
             except (OSError, ValueError):
                 LOG.exception('Cannot load saved settings')
         with sqlite3.connect(DATA / 'observations.sqlite3') as db:
@@ -193,6 +207,7 @@ class Lab:
             self.frame = None
             self.previous_frame = None
             self.orientation_epoch += 1
+            self.clear_detection()
             self.focus = None
             self.focus_frame = None
             self.reset_tracking()
@@ -313,6 +328,7 @@ class Lab:
             cap.release()
             with self.lock:
                 self.frame = None
+                self.clear_detection()
                 self.fps = 0
                 self.auto = False
                 self.reset_tracking()
@@ -325,6 +341,7 @@ class Lab:
             self.static_image = False
             self.camera_stop.set()
             self.orientation_epoch += 1
+            self.clear_detection()
             self.focus = None
             self.focus_frame = None
             self.reset_tracking()
@@ -333,7 +350,11 @@ class Lab:
             self.camera_thread.join(timeout=2)
 
     def ready(self) -> bool:
-        if not self.process or self.process.poll() is not None:
+        if not self.process:
+            return False
+        if self.process.poll() is not None:
+            if self.settings.model_id in NATIVE_MODELS:
+                self.error = f'Движок завершился ({self.process.returncode}); см. data/native-model.log'
             return False
         try:
             return requests.get(f'{API}/health', timeout=0.5).status_code == 200
@@ -344,10 +365,32 @@ class Lab:
         with self.lock:
             if self.process and self.process.poll() is None:
                 return
+            if self.busy:
+                raise RuntimeError("Дождитесь завершения запроса")
             import socket
             with socket.socket() as sock:
                 if sock.connect_ex(('127.0.0.1', 8084)) == 0:
                     raise RuntimeError('Порт 8084 занят; чужой сервер не используется')
+            spec = MODELS[self.settings.model_id]
+            if self.settings.model_id in NATIVE_MODELS:
+                binary = ROOT / '.venv-models/bin/python'
+                if not binary.is_file():
+                    raise RuntimeError('Установите дополнительные модели: ./install-models')
+                for path in spec.paths(self.root):
+                    if not path.is_file():
+                        raise RuntimeError(f'Файл отсутствует: {path}')
+                (DATA / 'detector-cache').mkdir(exist_ok=True)
+                if not (DATA / 'detector-cache/mobileclip_blt.ts').is_file():
+                    raise RuntimeError('Нет текстового энкодера YOLOE: ./install-models')
+                with (DATA / 'native-model.log').open('ab') as log:
+                    self.process = subprocess.Popen(
+                        [str(binary), '-m', 'backend.native_worker', self.settings.model_id,
+                         str(spec.paths(self.root)[0])], stdout=log, stderr=log,
+                        cwd=DATA / 'detector-cache', env={**os.environ, 'PYTHONPATH': str(ROOT), 'YOLO_AUTOINSTALL': 'false', 'HF_HUB_OFFLINE': '1',
+                                       'TRANSFORMERS_OFFLINE': '1',
+                                       'HF_HOME': str(DATA / 'native-cache')})
+                self.error = ''
+                return
             binary = self.root / 'src/llama.cpp/build-cuda/bin/llama-server'
             spec = MODELS[self.settings.model_id]
             model, projector = spec.paths(self.root)
@@ -361,6 +404,7 @@ class Lab:
     def model_off(self) -> None:
         with self.lock:
             self.auto = False
+            self.clear_detection()
             self.reset_tracking()
             self.focus = None
             self.focus_frame = None
@@ -376,6 +420,8 @@ class Lab:
 
     def submit(self, text: str, kind: str, chat_text: str | None = None) -> None:
         with self.lock:
+            if self.settings.model_id in NATIVE_MODELS:
+                raise RuntimeError('YOLOE: используйте панель детекции, а не чат')
             if kind in ('focus', 'track', 'refine', 'verify') and not MODELS[self.settings.model_id].grounding:
                 raise RuntimeError('Локализация этой модели пока не поддерживается')
             if self.static_image and kind in ('track', 'verify', 'auto'):
@@ -437,6 +483,19 @@ class Lab:
                 text_for_model = text
             content.extend([{'type': 'text', 'text': 'Текущий кадр:'}, image_part(region[0] if region else frame), {'type': 'text', 'text': text_for_model}])
             payload = {'messages': [{'role': 'system', 'content': ('You localize objects in images. Return only the requested JSON.' if kind in ('focus', 'track', 'refine', 'verify') else settings.prompt)}, {'role': 'user', 'content': content}], 'max_tokens': settings.max_tokens, 'temperature': 0.1 if kind in ('focus', 'track', 'refine', 'verify') else settings.temperature, 'stream': True}
+            if settings.model_id.startswith('smol'):
+                # A small VLM receives the image and the question, not router JSON or a Russian system turn.
+                english = text if kind == 'question' else 'Briefly describe this image.'
+                if settings.prompt not in (default_profile('qwen').prompt, default_profile(settings.model_id).prompt):
+                    english = settings.prompt + '\n' + english
+                if kind == 'auto' and self.previous_frame is not None:
+                    content = [image_part(self.previous_frame), image_part(frame),
+                               {'type': 'text', 'text': 'What visibly changed between these two images?'}]
+                else:
+                    content = [image_part(frame), {'type': 'text', 'text': english}]
+                payload['messages'] = [{'role': 'user', 'content': content}]
+            payload.update(repeat_penalty=settings.repeat_penalty,
+                           repeat_last_n=settings.repeat_last_n)
             if kind == 'question' and settings.model_id == 'qwen':
                 with self.lock:
                     history = context_messages(self.events)
@@ -467,6 +526,9 @@ class Lab:
                         reasoning += delta.get('reasoning_content') or ''
                         finish = choice.get('finish_reason') or finish
                     answer, thought = split_reasoning(raw_answer, reasoning)
+                    if kind not in ('focus', 'track', 'refine', 'verify') and repeated_suffix(answer):
+                        finish = 'repetition'
+                        break
                     with self.lock:
                         if self.pending is not None:
                             self.pending.update(answer=answer if chat_text is None or kind == "question" else "", reasoning=thought, seconds=round(time.monotonic()-start, 2))
@@ -515,6 +577,8 @@ class Lab:
                         self.tracking_event(f'{text}: {state}')
             if kind in ('focus', 'track', 'refine', 'verify') and not answer.strip() and finish != 'length':
                 answer = '[Пустой ответ локализации]'
+            if finish == 'repetition':
+                answer += '\n[Генерация остановлена: циклическое повторение]'
             if finish == 'length':
                 answer += '\n[Достигнут лимит генерации]'
             if not answer.strip() and kind not in ('focus', 'track', 'refine', 'verify'):
@@ -559,6 +623,67 @@ class Lab:
             with self.lock:
                 self.busy = False
                 self.pending = None
+
+    def clear_detection(self) -> None:
+        """Invalidate the detector snapshot while holding the state lock."""
+        self.detection_revision += 1
+        self.detection = self.detection_frame = None
+
+    def submit_detection(self, value: DetectionRequest) -> None:
+        """Reserve the current frame for a one-shot detector job."""
+        with self.lock:
+            if self.settings.model_id != 'yoloe' or self.busy or not self.frame or not self.ready():
+                raise RuntimeError('Выберите и включите YOLOE, загрузите кадр и дождитесь готовности')
+            self.clear_detection()
+            self.busy = True
+            self.started = time.monotonic()
+            self.error = ''
+            frame, stamp = self.frame, self.frame_time
+            self.last, self.last_time = frame, stamp
+            revision = self.detection_revision
+            settings = self.settings.model_copy(deep=True)
+        threading.Thread(target=self.detect, args=(value, frame, stamp, revision, settings), daemon=True).start()
+
+    def detect(self, value: DetectionRequest, frame: bytes, stamp: str, revision: int,
+               settings: Settings) -> None:
+        """Run detection and publish counts plus the annotated source frame."""
+        start = time.monotonic()
+        try:
+            response = requests.post(f'{API}/detect', json={'image': base64.b64encode(frame).decode(),
+                                     'request': value.model_dump()}, timeout=(10, 180))
+            packet = response.json()
+            if packet.get('error'):
+                raise RuntimeError(packet['error'])
+            response.raise_for_status()
+            items = validate_detections(packet['detections'], value)
+            totals = counts(items, value.classes)
+            marked = annotate(frame, items)
+            elapsed = time.monotonic() - start
+            answer = 'YOLOE: ' + ', '.join(f'{label}: {n}' for label, n in totals.items())
+            event = {'captured': stamp, 'kind': 'detection', 'question': ', '.join(value.classes),
+                     'answer': answer, 'seconds': round(elapsed, 2), 'model_id': 'yoloe',
+                     'detections': items, 'confidence': value.confidence, 'device': packet.get('device', '?')}
+            with self.lock:
+                if revision != self.detection_revision:
+                    return
+                self.detection = {**event, 'counts': totals, 'revision': revision}
+                self.detection_frame = marked
+                self.duration = elapsed
+                self.tokens_per_second = None
+                self.events = (self.events + [event])[-100:]
+            if settings.save_observations:
+                with sqlite3.connect(DATA / 'observations.sqlite3') as db:
+                    db.execute('INSERT INTO events (captured,kind,question,answer,seconds,settings,frame) VALUES (?,?,?,?,?,?,?)',
+                               (stamp, 'detection', event['question'], json.dumps(event, ensure_ascii=False),
+                                elapsed, settings.model_dump_json(), frame if settings.save_frames else None))
+        except Exception as exc:
+            LOG.exception('Detection failed')
+            with self.lock:
+                if revision == self.detection_revision:
+                    self.error = str(exc)
+        finally:
+            with self.lock:
+                self.busy = False
 
     def submit_dialog(self, text: str) -> None:
         """Reserve inference slot for natural-language command selection."""
@@ -752,7 +877,7 @@ async def lifespan(app: FastAPI):
         lab.model_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.13', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.16', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -774,7 +899,7 @@ def status() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError, IndexError):
         gpu = '—'
     with lab.lock:
-        return {'camera': lab.frame is not None and not lab.static_image, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'models': catalog(lab.root), 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
+        return {'camera': lab.frame is not None and not lab.static_image, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'models': catalog(lab.root), 'detection': lab.detection, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
 
 
 @app.post('/api/settings')
@@ -786,11 +911,20 @@ def settings(value: Settings) -> dict[str, bool]:
             raise HTTPException(409, "Сначала выключите модель и дождитесь завершения запроса")
         if lab.camera_thread and lab.camera_thread.is_alive() and any(getattr(old, k) != getattr(value, k) for k in ('camera', 'width', 'height', 'fps')):
             raise HTTPException(409, 'Остановите камеру перед сменой видеорежима')
+        fields = ('prompt', 'max_tokens', 'temperature', 'repeat_penalty', 'repeat_last_n')
+        profiles = dict(old.generation_profiles)
+        profiles[old.model_id] = GenerationProfile(**{key: getattr(value, key) for key in fields})
+        if old.model_id != value.model_id:
+            profile = profiles.get(value.model_id, default_profile(value.model_id))
+            value = value.model_copy(update=profile.model_dump())
+        profiles[value.model_id] = GenerationProfile(**{key: getattr(value, key) for key in fields})
+        value = value.model_copy(update={'generation_profiles': profiles})
         temp = DATA / 'settings.tmp'
         temp.write_text(value.model_dump_json(indent=2))
         temp.replace(DATA / 'settings.json')
         if (old.mirror, old.vertical_flip) != (value.mirror, value.vertical_flip):
             lab.orientation_epoch += 1
+            lab.clear_detection()
             lab.previous_frame = None
             lab.focus = None
             lab.focus_frame = None
@@ -800,6 +934,7 @@ def settings(value: Settings) -> dict[str, bool]:
                 lab.static_image = False
             lab.frame = None
         if old.model_id != value.model_id:
+            lab.clear_detection()
             lab.tokens_per_second = None
             lab.duration = 0
             lab.focus = lab.focus_frame = None
@@ -822,6 +957,8 @@ def control(action: str) -> dict[str, bool]:
             lab.model_off()
         elif action == 'auto-on':
             with lab.lock:
+                if lab.settings.model_id in NATIVE_MODELS:
+                    raise RuntimeError('Автоанализ этой модели пока не поддерживается')
                 if lab.static_image or not lab.frame or not lab.ready():
                     raise RuntimeError('Включите камеру и модель')
                 if lab.tracking:
@@ -838,6 +975,33 @@ def control(action: str) -> dict[str, bool]:
     except (RuntimeError, OSError) as exc:
         raise HTTPException(409, str(exc)) from exc
     return {'ok': True}
+
+
+@app.post('/api/detect')
+def detect(value: DetectionRequest) -> dict[str, bool]:
+    """Run YOLOE on the current frame without a language-model request."""
+    try:
+        lab.submit_detection(value)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {'ok': True}
+
+
+@app.post('/api/detect/clear')
+def clear_detection() -> dict[str, bool]:
+    """Discard the frozen detector result and return to the source."""
+    with lab.lock:
+        lab.clear_detection()
+    return {'ok': True}
+
+
+@app.get('/api/detect/frame')
+def detection_frame() -> Response:
+    """Return the annotated detector snapshot, never a stale live overlay."""
+    with lab.lock:
+        frame = lab.detection_frame
+    return Response(frame or b'', media_type='image/jpeg', status_code=200 if frame else 404,
+                    headers={'Cache-Control': 'no-store'})
 
 
 @app.post('/api/question')
@@ -925,6 +1089,16 @@ def focus_frame() -> Response:
                     headers={'Cache-Control': 'no-store'})
 
 
+@app.post('/api/dialog/clear')
+def clear_dialog() -> dict[str, bool]:
+    """Clear session dialogue and router context, preserving observation records."""
+    with lab.lock:
+        if lab.busy and lab.pending and lab.pending.get('kind') == 'question':
+            raise HTTPException(409, 'Дождитесь завершения диалога')
+        lab.events = [event for event in lab.events if event.get('kind') != 'question']
+    return {'ok': True}
+
+
 @app.get('/api/events')
 def events() -> list[dict[str, Any]]:
     with lab.lock:
@@ -961,6 +1135,7 @@ async def upload_image(request: Request) -> dict[str, bool]:
         if lab.busy or (lab.camera_thread and lab.camera_thread.is_alive()):
             raise HTTPException(409, 'Остановите камеру и дождитесь завершения запроса')
         lab.orientation_epoch += 1
+        lab.clear_detection()
         lab.reset_tracking()
         lab.focus = lab.focus_frame = lab.previous_frame = None
         lab.auto = False

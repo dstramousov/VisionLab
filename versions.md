@@ -81,3 +81,20 @@ Initial control and observation panel.
 - Resume dialogue auto-scroll on prompt submission while preserving manual reading position during streaming.
 - Make settings sections independently expandable and persist their open states in the browser.
 - Leave the right-panel layout and inference behavior unchanged.
+
+## v0.0.13 -> v0.0.14
+
+- Add dialogue copy, jump to latest, and server-side session context reset.
+- Persist generation profiles by model and guard against repeated output.
+- Send direct image prompts to SmolVLM2 and add experimental isolated native adapters for Moondream and Florence-2.
+
+## v0.0.14 -> v0.0.15
+
+- Use the Moonfile INT8 container for the pinned Moondream 0.5B CPU client; reject the legacy ONNX container before caching.
+
+## v0.0.15 -> v0.0.16
+
+- Narrow the active registry to Qwen, SmolVLM2 500M and YOLOE; migrate retired model selections.
+- Remove Moondream and Florence runtime adapters; install only YOLOE dependencies in the existing isolated environment.
+- Add explicit multi-object detection with English classes, confidence threshold, counts, snapshot boxes and observation events.
+- Keep one active inference engine; preserve the existing camera and CSRT workflow.

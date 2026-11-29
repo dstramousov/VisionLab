@@ -138,3 +138,14 @@ main>aside, .center{min-height:0;min-width:0;overflow:auto}section{padding:9px;m
 
 /* Preserve the reading position explicitly when streaming replaces the feed. */
 #chat { overflow-anchor: none; }
+
+/* Dialogue tools are siblings of the accordion toggle, not nested buttons. */
+.dialog-toolbar { display: flex; align-items: center; gap: 5px; }
+.dialog-toolbar #chat-toggle { flex: 1; min-width: 0; width: auto; }
+.toolbar-action { flex: none; min-width: 25px; min-height: 25px; padding: 1px 4px; line-height: 1; font-size: 14px; }
+#chat-clear:not(:disabled):hover { background: #64373c; }
+
+#detector:not([hidden]) { display: grid; gap: 5px; margin: 6px 0; }
+#detector .controls { align-items: end; }
+#detector .controls label { flex: 0 0 80px; }
+#detect-result { overflow-wrap: anywhere; }

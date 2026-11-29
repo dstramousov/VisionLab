@@ -54,6 +54,11 @@ class PanelTest(unittest.TestCase):
                 const testStatus = {json.dumps(status)};
                 const testEvents = {json.dumps(events)};
                 window.fetch = async (path, options) => {{
+                    if (path === '/api/dialog/clear') {{
+                        for (let i = testEvents.length - 1; i >= 0; i--) {{
+                            if (testEvents[i].kind === 'question') testEvents.splice(i, 1);
+                        }}
+                    }}
                     if (path === '/api/question') {{
                         const {{text}} = JSON.parse(options.body);
                         testEvents.push({{captured: 'new', kind: 'question', question: text,
@@ -226,4 +231,39 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(page.locator('#right-panels').get_attribute('data-expanded'), 'events')
             page.click('#chat-toggle')
             self.assertLess(chat.evaluate(distance), 4)
+            # Copy all exchanges, not the observation feed or hidden reasoning.
+            page.evaluate("testEvents.at(-1).pending = false; testEvents.at(-1).answer = 'Last response'; testEvents.at(-1).model_id = 'smol22'; testEvents.push({kind:'auto', captured:'last', answer:'Unrelated observation', seconds:1}); renderEvents(testEvents)")
+            page.click('#chat-copy')
+            copied = page.evaluate('window.copiedText')
+            self.assertIn('Question 0', copied)
+            self.assertIn('Last response', copied)
+            self.assertIn('smol22', copied)
+            self.assertNotIn('Unrelated observation', copied)
+            chat.evaluate('el => el.scrollTop = 0')
+            page.click('#chat-bottom')
+            self.assertLess(chat.evaluate(distance), 4)
+            page.click('#chat-clear')
+            page.wait_for_function("document.querySelectorAll('#chat .entry').length === 0")
+            self.assertEqual(page.locator('#right-panels').get_attribute('data-expanded'), 'chat')
+            self.assertTrue(page.locator('#chat-copy').is_disabled())
+            page.click('#events-toggle')
+            self.assertIn('Unrelated observation', page.locator('#events').inner_text())
+            # Detector is a distinct snapshot tool, not a dialogue model.
+            page.evaluate("""async () => {
+                testStatus.settings.model_id = 'yoloe';
+                testStatus.models.find(m => m.id === 'yoloe').installed = true;
+                testStatus.static_image = true;
+                testStatus.detection = {revision: 7, counts: {person: 3, dog: 0}, seconds: 0.3, device: 'cuda:0'};
+                loadSettings(testStatus);
+                await refresh();
+            }""")
+            self.assertTrue(page.locator('#detector').is_visible())
+            self.assertTrue(page.locator('#detect-run').is_enabled())
+            self.assertTrue(page.locator('#question button').is_disabled())
+            self.assertTrue(page.locator('#detection-image').is_visible())
+            self.assertIn('person: 3', page.locator('#detect-result').inner_text())
+            self.assertIn('dog: 0', page.locator('#detect-result').inner_text())
+            page.evaluate("async () => {testStatus.detection = null; await refresh();}")
+            self.assertFalse(page.locator('#detection-image').is_visible())
+            self.assertTrue(page.locator('#detect-clear').is_disabled())
             browser.close()

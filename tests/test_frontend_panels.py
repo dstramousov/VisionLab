@@ -53,8 +53,15 @@ class PanelTest(unittest.TestCase):
                 }}}});
                 const testStatus = {json.dumps(status)};
                 const testEvents = {json.dumps(events)};
-                window.fetch = async path => ({{ok: true, json: async () =>
-                    path === '/api/status' ? testStatus : testEvents}});
+                window.fetch = async (path, options) => {{
+                    if (path === '/api/question') {{
+                        const {{text}} = JSON.parse(options.body);
+                        testEvents.push({{captured: 'new', kind: 'question', question: text,
+                            answer: '', pending: true, seconds: 0}});
+                    }}
+                    return {{ok: true, json: async () =>
+                        path === '/api/status' ? testStatus : testEvents}};
+                }};
                 window.setInterval = () => 0;
                 window.copiedText = null;
                 window.rejectClipboard = false;
@@ -69,24 +76,37 @@ class PanelTest(unittest.TestCase):
             html = html.replace(f'<script src="app.js?v={version}"></script>', f'<script>{fixture}</script><script>{js}</script>')
             page.set_content(html)
             page.locator('#chat .entry').last.wait_for()
-            # Settings are mutually exclusive; values survive collapse and restore.
+            # Settings are independent; values survive collapse and restore.
             self.assertTrue(page.locator('#settings-source').is_visible())
             self.assertEqual(page.locator('.settings-content:visible').count(), 1)
             page.click('#settings-analysis-toggle')
             page.fill('#interval', '17')
             page.click('#settings-model-toggle')
-            self.assertFalse(page.locator('#settings-analysis').is_visible())
+            self.assertTrue(page.locator('#settings-source').is_visible())
+            self.assertTrue(page.locator('#settings-analysis').is_visible())
             self.assertTrue(page.locator('#settings-model').is_visible())
             self.assertTrue(page.locator('#save').is_visible())
             page.click('#settings-analysis-toggle')
+            self.assertFalse(page.locator('#settings-analysis').is_visible())
+            self.assertEqual(page.locator('.settings-content:visible').count(), 2)
+            page.click('#settings-analysis-toggle')
             self.assertEqual(page.locator('#interval').input_value(), '17')
-            self.assertEqual(page.locator('.settings-content:visible').count(), 1)
-            self.assertEqual(page.evaluate("localStorage.getItem('visionlab.settings-panel')"), 'analysis')
-            page.evaluate("selectSettingsPanel('source', false); initializeSettingsPanels()")
-            self.assertTrue(page.locator('#settings-analysis').is_visible())
+            self.assertEqual(page.locator('.settings-content:visible').count(), 3)
+            page.click('#settings-instruction-toggle')
+            self.assertEqual(page.locator('.settings-content:visible').count(), 4)
+            saved = page.evaluate("JSON.parse(localStorage.getItem('visionlab.settings-panels'))")
+            self.assertCountEqual(saved, ['source', 'analysis', 'model', 'instruction'])
+            page.evaluate("setSettingsPanels([], false); initializeSettingsPanels()")
+            self.assertEqual(page.locator('.settings-content:visible').count(), 4)
             self.assertEqual(page.locator('#settings-analysis-toggle').get_attribute('aria-expanded'), 'true')
-            page.evaluate("localStorage.setItem('visionlab.settings-panel', 'invalid'); initializeSettingsPanels()")
+            for panel in ('source', 'analysis', 'model', 'instruction'):
+                page.click(f'#settings-{panel}-toggle')
+            self.assertEqual(page.locator('.settings-content:visible').count(), 0)
+            page.evaluate("initializeSettingsPanels()")
+            self.assertEqual(page.locator('.settings-content:visible').count(), 0)
+            page.evaluate("localStorage.setItem('visionlab.settings-panels', 'invalid'); initializeSettingsPanels()")
             self.assertTrue(page.locator('#settings-source').is_visible())
+            self.assertEqual(page.locator('.settings-content:visible').count(), 1)
             # Each bubble copies only its own literal text, without metadata or reasoning.
             latest = page.locator('#chat .entry').last
             user = latest.locator('.message-user')
@@ -165,4 +185,45 @@ class PanelTest(unittest.TestCase):
             self.assertTrue(latest.locator('.message-model .message-copy').is_disabled())
             self.assertEqual(latest.locator('.message-user .message-text').inner_text(), '<b>Literal</b>')
             self.assertEqual(latest.locator('b').count(), 0)
+            # A new submission resumes follow even while reading an older exchange.
+            page.set_viewport_size({'width': 1440, 'height': 900})
+            page.evaluate("""() => {
+                testEvents.splice(0, testEvents.length);
+                for (let i = 0; i < 20; i++) testEvents.push({captured: String(i),
+                    kind: 'question', question: 'Question ' + i,
+                    answer: 'Long answer '.repeat(60), seconds: 1});
+                renderEvents(testEvents);
+                document.getElementById('chat').scrollTop = 0;
+            }""")
+            distance = "el => el.scrollHeight - el.clientHeight - el.scrollTop"
+            chat = page.locator('#chat')
+            self.assertGreater(chat.evaluate(distance), 500)
+            page.fill('#text', 'New question from Enter')
+            page.press('#text', 'Enter')
+            page.wait_for_function("testEvents.at(-1).question === 'New question from Enter'")
+            page.locator('#chat .entry').last.get_by_text('New question from Enter').wait_for()
+            self.assertLess(chat.evaluate(distance), 4)
+            # Simulate incremental generation and completion.
+            page.evaluate("testEvents.at(-1).answer = 'Streaming answer '.repeat(200); renderEvents(testEvents)")
+            self.assertLess(chat.evaluate(distance), 4)
+            chat.evaluate('el => el.scrollTop = 100')
+            page.evaluate("testEvents.at(-1).answer += 'More text '.repeat(200); renderEvents(testEvents)")
+            self.assertAlmostEqual(chat.evaluate('el => el.scrollTop'), 100, delta=2)
+            page.evaluate("testEvents.at(-1).pending = false; renderEvents(testEvents)")
+            self.assertAlmostEqual(chat.evaluate('el => el.scrollTop'), 100, delta=2)
+            page.fill('#text', 'New question from button')
+            page.click('#question button')
+            page.locator('#chat .entry').last.get_by_text('New question from button').wait_for()
+            self.assertLess(chat.evaluate(distance), 4)
+            page.evaluate("testEvents.at(-1).answer = 'Final answer '.repeat(100); testEvents.at(-1).pending = false; renderEvents(testEvents)")
+            self.assertLess(chat.evaluate(distance), 4)
+            # Submission from observation mode does not change the selected panel.
+            chat.evaluate('el => el.scrollTop = 0')
+            page.click('#events-toggle')
+            page.fill('#text', 'Question while observing')
+            page.press('#text', 'Enter')
+            page.locator('#chat .entry').last.get_by_text('Question while observing').wait_for()
+            self.assertEqual(page.locator('#right-panels').get_attribute('data-expanded'), 'events')
+            page.click('#chat-toggle')
+            self.assertLess(chat.evaluate(distance), 4)
             browser.close()

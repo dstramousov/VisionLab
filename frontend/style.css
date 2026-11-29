@@ -75,7 +75,7 @@ main>aside, .center{min-height:0;min-width:0;overflow:auto}section{padding:9px;m
   .right[data-expanded="events"] #events { min-height: 220px; max-height: 50vh; }
 }
 
-/* Left accordion and independent chat bubbles. */
+/* Independent settings sections and chat bubbles. */
 .settings-panels .settings-panel > h2 { margin: 0; }
 .settings-panels .settings-content { margin-top: 7px; }
 .settings-panels [hidden] { display: none !important; }
@@ -135,3 +135,6 @@ main>aside, .center{min-height:0;min-width:0;overflow:auto}section{padding:9px;m
 .copy-feedback { color: #8ec5ff; }
 .message-text { white-space: pre-wrap; }
 #chat .message details { margin: 5px 0 0; }
+
+/* Preserve the reading position explicitly when streaming replaces the feed. */
+#chat { overflow-anchor: none; }

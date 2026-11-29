@@ -43,7 +43,7 @@ function selectPanel(panel, persist = true) {
   if (changed && expandedPanel === 'chat') {
     expandedChatScroll = {
       top: chat.scrollTop,
-      follow: chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40,
+      follow: chat.scrollHeight - chat.scrollTop - chat.clientHeight < 4,
     };
   }
   expandedPanel = panel;
@@ -72,29 +72,41 @@ function initializePanels() {
   $('chat-toggle').onclick = () => selectPanel('chat');
 }
 
-// Settings accordion keeps the original controls mounted, including unsaved values.
-const settingsPanelKey = 'visionlab.settings-panel';
+// Settings sections are independent; keep unsaved controls mounted.
+const settingsPanelKey = 'visionlab.settings-panels';
 const settingsPanels = ['source', 'analysis', 'model', 'instruction'];
 
-function selectSettingsPanel(panel, persist = true) {
-  if (!settingsPanels.includes(panel)) return;
+function setSettingsPanels(panels, persist = true) {
   for (const key of settingsPanels) {
-    const expanded = key === panel;
+    const expanded = panels.includes(key);
     $(`settings-${key}-toggle`).setAttribute('aria-expanded', String(expanded));
     $(`settings-${key}`).hidden = !expanded;
   }
   if (persist) {
-    try { localStorage.setItem(settingsPanelKey, panel); } catch (_) { /* Storage can be disabled. */ }
+    try { localStorage.setItem(settingsPanelKey, JSON.stringify(panels)); } catch (_) { /* Storage can be disabled. */ }
   }
+}
+
+function toggleSettingsPanel(panel) {
+  const open = settingsPanels.filter(key => !$(`settings-${key}`).hidden);
+  setSettingsPanels(open.includes(panel) ? open.filter(key => key !== panel) : [...open, panel]);
 }
 
 function initializeSettingsPanels() {
   let saved;
-  try { saved = localStorage.getItem(settingsPanelKey); } catch (_) { /* Use default. */ }
-  selectSettingsPanel(settingsPanels.includes(saved) ? saved : 'source', false);
+  try { saved = JSON.parse(localStorage.getItem(settingsPanelKey)); } catch (_) { /* Use default. */ }
+  const valid = Array.isArray(saved) && saved.every(key => settingsPanels.includes(key));
+  setSettingsPanels(valid ? saved : ['source'], false);
   for (const key of settingsPanels) {
-    $(`settings-${key}-toggle`).onclick = () => selectSettingsPanel(key);
+    $(`settings-${key}-toggle`).onclick = () => toggleSettingsPanel(key);
   }
+}
+
+function followNewQuestion() {
+  // Explicit submission resumes following, even after reading older messages.
+  const chat = $('chat');
+  chat.scrollTop = chat.scrollHeight;
+  if (expandedPanel === 'events') expandedChatScroll = {top: 0, follow: true};
 }
 
 function messageBubble(role, text, pending = false) {
@@ -189,7 +201,7 @@ function renderEvents(events) {
     if (renderedFeeds.get(id) === feedKey) continue;
     renderedFeeds.set(id, feedKey);
     const opened = new Set([...pane.querySelectorAll('details[open]')].map(d => d.dataset.key));
-    const follow = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
+    const follow = pane.scrollHeight - pane.scrollTop - pane.clientHeight < (id === 'chat' ? 4 : 40);
     const oldScroll = pane.scrollTop;
     const entries = items.map((e, index) => {
       const card = document.createElement('article');
@@ -283,7 +295,18 @@ async function refresh() {
 }
 for(const id of ['cam','model','auto','snapshot']) $(id).onclick=async()=>{try{$('error').textContent='';if(['camera-on','model-on','auto-on','snapshot'].includes($(id).dataset.action))await save();await api('control/'+$(id).dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('save').onclick=async()=>{try{await save();$('error').textContent='Настройки применены';}catch(e){$('error').textContent=e.message;}};
-$('question').onsubmit=async e=>{e.preventDefault();try{const text=$('text').value.trim();if(!text)return;await save();await api('question',{text});$('text').value='';await refresh();}catch(e){$('error').textContent=e.message;}};
+$('question').onsubmit=async e=>{
+  e.preventDefault();
+  const text = $('text').value.trim();
+  if (!text || $('question').querySelector('button').disabled) return;
+  followNewQuestion();
+  try {
+    await save();
+    await api('question', {text});
+    $('text').value = '';
+    await refresh();
+  } catch(e) { $('error').textContent = e.message; }
+};
 for (const id of ['mirror','vertical_flip']) $(id).onchange=async()=>{try{await save();await refresh();}catch(e){$('error').textContent=e.message;}};
 $('find').onclick=async()=>{try{const text=$('target').value.trim();if(!text)throw Error('Введите название объекта');await save();await api('focus',{text});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('track').onclick=async()=>{try{const text=$('target').value.trim();if(!text)throw Error('Введите название объекта');await save();await api('track',{text});showFocus=false;await refresh();}catch(e){$('error').textContent=e.message;}};

@@ -75,3 +75,9 @@ Initial control and observation panel.
 - Display dialogue as separate user and model bubbles with independent clipboard actions and preserve answer telemetry.
 - Collapse settings into a mutually exclusive browser-local accordion; keep Apply settings available.
 - Retain existing inference, analysis, and tracking behavior.
+
+## v0.0.12 -> v0.0.13
+
+- Resume dialogue auto-scroll on prompt submission while preserving manual reading position during streaming.
+- Make settings sections independently expandable and persist their open states in the browser.
+- Leave the right-panel layout and inference behavior unchanged.

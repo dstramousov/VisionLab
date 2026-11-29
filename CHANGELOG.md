@@ -65,3 +65,9 @@
 - Use explicit grid rows for the right-panel accordion and highlight the expanded header.
 - Version frontend asset URLs to avoid mixing cached CSS or JavaScript with new HTML.
 - Verify actual panel geometry and asset loading over HTTP at desktop and narrow viewport sizes.
+
+## v0.0.12
+
+- Display dialogue as separate user and model bubbles with independent clipboard actions and preserve answer telemetry.
+- Collapse settings into a mutually exclusive browser-local accordion; keep Apply settings available.
+- Retain existing inference, analysis, and tracking behavior.

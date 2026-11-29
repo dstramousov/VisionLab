@@ -72,6 +72,92 @@ function initializePanels() {
   $('chat-toggle').onclick = () => selectPanel('chat');
 }
 
+// Settings accordion keeps the original controls mounted, including unsaved values.
+const settingsPanelKey = 'visionlab.settings-panel';
+const settingsPanels = ['source', 'analysis', 'model', 'instruction'];
+
+function selectSettingsPanel(panel, persist = true) {
+  if (!settingsPanels.includes(panel)) return;
+  for (const key of settingsPanels) {
+    const expanded = key === panel;
+    $(`settings-${key}-toggle`).setAttribute('aria-expanded', String(expanded));
+    $(`settings-${key}`).hidden = !expanded;
+  }
+  if (persist) {
+    try { localStorage.setItem(settingsPanelKey, panel); } catch (_) { /* Storage can be disabled. */ }
+  }
+}
+
+function initializeSettingsPanels() {
+  let saved;
+  try { saved = localStorage.getItem(settingsPanelKey); } catch (_) { /* Use default. */ }
+  selectSettingsPanel(settingsPanels.includes(saved) ? saved : 'source', false);
+  for (const key of settingsPanels) {
+    $(`settings-${key}-toggle`).onclick = () => selectSettingsPanel(key);
+  }
+}
+
+function messageBubble(role, text, pending = false) {
+  const bubble = document.createElement('div');
+  bubble.className = `message message-${role}`;
+  const head = document.createElement('div');
+  head.className = 'message-head';
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'message-copy';
+  const label = role === 'user' ? 'Копировать запрос' : 'Копировать ответ';
+  copy.title = label;
+  copy.setAttribute('aria-label', label);
+  copy.textContent = '⧉';
+  copy.disabled = !text;
+  const name = document.createElement('span');
+  name.textContent = role === 'user' ? 'Вы' : 'Модель';
+  const feedback = document.createElement('span');
+  feedback.className = 'copy-feedback';
+  feedback.setAttribute('role', 'status');
+  let timer;
+  copy.onclick = async () => {
+    clearTimeout(timer);
+    try {
+      await navigator.clipboard.writeText(text);
+      feedback.textContent = 'Скопировано';
+      copy.textContent = '✓';
+    } catch (_) {
+      feedback.textContent = 'Не удалось скопировать';
+      copy.textContent = '⧉';
+    }
+    timer = setTimeout(() => {
+      feedback.textContent = '';
+      copy.textContent = '⧉';
+    }, 1800);
+  };
+  head.append(copy, name, feedback);
+  const body = document.createElement('div');
+  body.className = 'message-text';
+  body.textContent = text || (pending ? 'Анализируется…' : '');
+  bubble.append(head, body);
+  return bubble;
+}
+
+function appendReasoning(parent, e, key, opened) {
+  if (!e.reasoning) return;
+  const details = document.createElement('details');
+  details.dataset.key = key;
+  details.open = opened.has(key);
+  const summary = document.createElement('summary');
+  summary.textContent = 'Рассуждения';
+  details.append(summary, document.createTextNode(e.reasoning));
+  parent.append(details);
+}
+
+function eventStamp(e) {
+  const stamp = document.createElement('small');
+  stamp.textContent = `${e.captured} · ${e.seconds} сек.`;
+  if (e.model_id) stamp.textContent += ' · ' + e.model_id +
+    (e.tokens_per_second == null ? '' : ' · ' + Number(e.tokens_per_second).toFixed(1) + ' ток/с');
+  return stamp;
+}
+
 function countObservations(events) {
   // Count completed entries only; streaming updates are not additional observations.
   const current = new Map();
@@ -90,24 +176,44 @@ function countObservations(events) {
   updateUnreadBadge();
 }
 
+const renderedFeeds = new Map();
 function renderEvents(events) {
-  const key=JSON.stringify(events); if(key===previousEvents)return; previousEvents=key;
+  const key = JSON.stringify(events);
+  if (key === previousEvents) return;
+  previousEvents = key;
   countObservations(events);
-  for(const id of ['events','chat']) {
-    const pane=$(id); const opened = new Set([...pane.querySelectorAll('details[open]')].map(d=>d.dataset.key));
-    const follow = pane.scrollHeight-pane.scrollTop-pane.clientHeight < 40;
+  for (const id of ['events', 'chat']) {
+    const pane = $(id);
+    const items = events.filter(e => id === 'chat' ? e.kind === 'question' : e.kind !== 'question');
+    const feedKey = JSON.stringify(items);
+    if (renderedFeeds.get(id) === feedKey) continue;
+    renderedFeeds.set(id, feedKey);
+    const opened = new Set([...pane.querySelectorAll('details[open]')].map(d => d.dataset.key));
+    const follow = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
     const oldScroll = pane.scrollTop;
-    pane.replaceChildren();
-    const items=events.filter(e=>id==='chat'?e.kind==='question':e.kind!=='question');
-    for(const e of items) {
-      const card=document.createElement('article');card.className='entry';
-      const stamp=document.createElement('small');stamp.textContent=`${e.captured} · ${e.seconds} сек.`;card.append(stamp);
-      if(e.model_id)stamp.textContent+=' · '+e.model_id+(e.tokens_per_second==null?'':' · '+Number(e.tokens_per_second).toFixed(1)+' ток/с');
-      if(e.kind==='question'){const q=document.createElement('div');q.className='question';q.textContent=e.question;card.append(q);}
-      if(e.reasoning){const d=document.createElement('details');d.dataset.key=e.captured+e.kind;d.open=opened.has(d.dataset.key);const summary=document.createElement('summary');summary.textContent='Рассуждения';d.append(summary,document.createTextNode(e.reasoning));card.append(d);}
-      const a=document.createElement('div');a.textContent=e.answer || (e.pending?'Анализируется…':'');card.append(a);pane.append(card);
-    }
-    pane.scrollTop=follow?pane.scrollHeight:oldScroll;
+    const entries = items.map((e, index) => {
+      const card = document.createElement('article');
+      card.className = 'entry';
+      const reasoningKey = `${index}:${e.captured}:${e.kind}`;
+      if (id === 'chat') {
+        card.classList.add('chat-exchange');
+        const question = messageBubble('user', e.question || '');
+        const answer = messageBubble('model', e.answer || '', e.pending);
+        const stamp = eventStamp(e);
+        answer.insertBefore(stamp, answer.lastElementChild);
+        appendReasoning(answer, e, reasoningKey, opened);
+        card.append(question, answer);
+      } else {
+        card.append(eventStamp(e));
+        appendReasoning(card, e, reasoningKey, opened);
+        const answer = document.createElement('div');
+        answer.textContent = e.answer || (e.pending ? 'Анализируется…' : '');
+        card.append(answer);
+      }
+      return card;
+    });
+    pane.replaceChildren(...entries);
+    pane.scrollTop = follow ? pane.scrollHeight : oldScroll;
   }
 }
 let focusKey = '', showFocus = false, viewRevision = 0;
@@ -186,7 +292,7 @@ $('focus-clear').onclick=async()=>{try{await api('focus/clear',{});await refresh
 $('focus-view').onclick=()=>{showFocus=!showFocus;if(showFocus)$('focus-image').src='/api/focus/frame?t='+Date.now();refresh();};
 $('refine').onclick=async()=>{try{await api('focus/refine',{});await refresh();}catch(e){$('error').textContent=e.message;}};
 for(const id of ['trajectory','verify-interval']) $(id).onchange=async()=>{try{await api('attention/settings',{trajectory:$('trajectory').checked,verify_interval:Number($('verify-interval').value)});await refresh();}catch(e){$('error').textContent=e.message;}};
-$('help').onclick=()=>$('manual').showModal();initializePanels();refresh();setInterval(refresh,1000);
+$('help').onclick=()=>$('manual').showModal();initializePanels();initializeSettingsPanels();refresh();setInterval(refresh,1000);
 
 $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$('question').querySelector('button').disabled)$('question').requestSubmit();}});
 

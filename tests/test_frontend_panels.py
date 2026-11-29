@@ -27,7 +27,8 @@ class PanelTest(unittest.TestCase):
         status.update(model=True, source_ready=True, auto=False)
         events = [
             {'captured': '1', 'kind': 'question', 'question': 'First?', 'answer': 'First answer', 'seconds': 1},
-            {'captured': '2', 'kind': 'question', 'question': 'Second?', 'answer': 'Second answer', 'seconds': 1},
+            {'captured': '2', 'kind': 'question', 'question': 'Second?', 'answer': 'Second answer', 'seconds': 1, 'reasoning': 'Hidden thought',
+             'model_id': 'smol22', 'tokens_per_second': 140.5},
             {'captured': '3', 'kind': 'auto', 'answer': 'First observation', 'seconds': 1},
         ]
         with sync_playwright() as playwright:
@@ -55,11 +56,54 @@ class PanelTest(unittest.TestCase):
                 window.fetch = async path => ({{ok: true, json: async () =>
                     path === '/api/status' ? testStatus : testEvents}});
                 window.setInterval = () => 0;
+                window.copiedText = null;
+                window.rejectClipboard = false;
+                Object.defineProperty(navigator, 'clipboard', {{value: {{
+                    writeText: async text => {{
+                        if (window.rejectClipboard) throw Error('Denied');
+                        window.copiedText = text;
+                    }},
+                }}}});
             """
             html = html.replace(f'<link rel="stylesheet" href="style.css?v={version}">', f'<style>{css}</style>')
             html = html.replace(f'<script src="app.js?v={version}"></script>', f'<script>{fixture}</script><script>{js}</script>')
             page.set_content(html)
             page.locator('#chat .entry').last.wait_for()
+            # Settings are mutually exclusive; values survive collapse and restore.
+            self.assertTrue(page.locator('#settings-source').is_visible())
+            self.assertEqual(page.locator('.settings-content:visible').count(), 1)
+            page.click('#settings-analysis-toggle')
+            page.fill('#interval', '17')
+            page.click('#settings-model-toggle')
+            self.assertFalse(page.locator('#settings-analysis').is_visible())
+            self.assertTrue(page.locator('#settings-model').is_visible())
+            self.assertTrue(page.locator('#save').is_visible())
+            page.click('#settings-analysis-toggle')
+            self.assertEqual(page.locator('#interval').input_value(), '17')
+            self.assertEqual(page.locator('.settings-content:visible').count(), 1)
+            self.assertEqual(page.evaluate("localStorage.getItem('visionlab.settings-panel')"), 'analysis')
+            page.evaluate("selectSettingsPanel('source', false); initializeSettingsPanels()")
+            self.assertTrue(page.locator('#settings-analysis').is_visible())
+            self.assertEqual(page.locator('#settings-analysis-toggle').get_attribute('aria-expanded'), 'true')
+            page.evaluate("localStorage.setItem('visionlab.settings-panel', 'invalid'); initializeSettingsPanels()")
+            self.assertTrue(page.locator('#settings-source').is_visible())
+            # Each bubble copies only its own literal text, without metadata or reasoning.
+            latest = page.locator('#chat .entry').last
+            user = latest.locator('.message-user')
+            model = latest.locator('.message-model')
+            self.assertGreater(user.bounding_box()['x'], model.bounding_box()['x'])
+            user.locator('.message-copy').click()
+            self.assertEqual(page.evaluate('window.copiedText'), 'Second?')
+            self.assertEqual(user.locator('.copy-feedback').inner_text(), 'Скопировано')
+            model.locator('.message-copy').click()
+            self.assertEqual(page.evaluate('window.copiedText'), 'Second answer')
+            self.assertIn('smol22', model.locator('small').inner_text())
+            self.assertIn('140.5', model.locator('small').inner_text())
+            self.assertFalse(model.locator('details').evaluate('(el) => el.open'))
+            page.evaluate('window.rejectClipboard = true')
+            model.locator('.message-copy').click()
+            self.assertEqual(model.locator('.copy-feedback').inner_text(), 'Не удалось скопировать')
+            page.evaluate('window.rejectClipboard = false')
             self.assertFalse(page.locator('#events').is_visible())
             self.assertEqual(page.locator('#chat .entry:visible').count(), 2)
             self.assertTrue(page.locator('#text').is_visible())
@@ -113,4 +157,12 @@ class PanelTest(unittest.TestCase):
             self.assertTrue(page.locator('#text').is_visible())
             page.click('#chat-toggle')
             self.assertEqual(page.locator('#chat .entry:visible').count(), 2)
+            # A pending answer cannot copy the placeholder; literal markup stays text.
+            events.append({'captured': '5', 'kind': 'question', 'question': '<b>Literal</b>',
+                           'answer': '', 'pending': True, 'seconds': 0})
+            page.evaluate('renderEvents(' + json.dumps(events) + ')')
+            latest = page.locator('#chat .entry').last
+            self.assertTrue(latest.locator('.message-model .message-copy').is_disabled())
+            self.assertEqual(latest.locator('.message-user .message-text').inner_text(), '<b>Literal</b>')
+            self.assertEqual(latest.locator('b').count(), 0)
             browser.close()

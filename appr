@@ -20,17 +20,18 @@ if [[ -z "$(git status --porcelain)" ]]; then
     exit 0
 fi
 
-latest_heading="$(grep -E '^## v[0-9]+\.[0-9]+\.[0-9]+ -> v[0-9]+\.[0-9]+\.[0-9]+' "$VERSIONS_FILE" | tail -n 1)"
+latest_heading="$(grep -E '^## ' "$VERSIONS_FILE" | tail -n 1 || true)"
 
-if [[ -z "$latest_heading" ]]; then
-    echo "ERROR: could not find latest version heading in $VERSIONS_FILE"
+# Check the actual last section, rather than silently skipping malformed headings.
+if [[ ! "$latest_heading" =~ ^##\ v[0-9]+\.[0-9]+\.[0-9]+\ -\>\ v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    echo "ERROR: invalid latest heading in $VERSIONS_FILE: $latest_heading" >&2
     exit 1
 fi
-
+heading_version="${BASH_REMATCH[1]}"
 version_jump="${latest_heading#### }"
 version=$(cat VERSION)
-if [[ "$version_jump" != *"-> v${version}" ]]; then
-    echo "ERROR: VERSION and versions.md differ" >&2
+if [[ "$heading_version" != "$version" ]]; then
+    echo "ERROR: VERSION ($version) and versions.md ($heading_version) differ" >&2
     exit 1
 fi
 

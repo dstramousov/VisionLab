@@ -52,3 +52,11 @@ def context_messages(events: list[dict[str, Any]]) -> list[dict[str, str]]:
     return [{'role': role, 'content': str(e.get(key, ''))[:1000]}
             for e in [item for item in events if item.get('kind') == 'question'][-4:]
             for role, key in [('user', 'question'), ('assistant', 'answer')]]
+
+
+def direct_question(text: str) -> bool:
+    """Recognize unambiguous scene questions without an extra model call."""
+    normalized = ' '.join(text.lower().replace('ё', 'е').strip(' ?.!').split())
+    return normalized in {'что ты видишь', 'что ты сейчас видишь',
+                          'что находится перед камерой', 'опиши изображение',
+                          'опиши кадр', 'опиши текущую сцену', 'что на фото'}

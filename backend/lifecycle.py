@@ -1,5 +1,6 @@
 """Inspect and stop only the local VisionLab backend process."""
 import sys
+import socket
 from pathlib import Path
 
 import psutil
@@ -27,6 +28,10 @@ def main() -> int:
     servers = owned_servers()
     if sys.argv[1:] == ['status']:
         print('VisionLab: ' + (', '.join(str(p.pid) for p in servers) or 'OFF'))
+        with socket.socket() as sock:
+            sock.settimeout(0.3)
+            listening = sock.connect_ex(('127.0.0.1', 8090)) == 0
+        print('Port 8090: ' + ('LISTEN' if listening else 'no listener'))
         return 0
     if sys.argv[1:] != ['stop']:
         return 2

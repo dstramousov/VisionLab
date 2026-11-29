@@ -15,3 +15,44 @@ main>aside, .center{min-height:0;min-width:0;overflow:auto}section{padding:9px;m
 .attention-options{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.attention-options label{display:flex;align-items:center;gap:5px}.attention-options select{width:auto}
 
 .engineering{margin-top:6px}.engineering>summary{cursor:pointer;color:var(--muted)}#emergency-clear{align-self:flex-start;margin-top:4px}#focus-status{margin-top:5px}
+
+#photo[hidden]{display:none}#photo-pick{display:block;width:100%;margin-top:4px}#photo-name{display:block;overflow-wrap:anywhere;margin-top:4px}
+
+/* Mutually exclusive right panels; the composer remains available in both modes. */
+.right > section { flex: 1 1 0; }
+.right .panel-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 3px 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font: inherit;
+  font-weight: 650;
+  text-align: left;
+}
+.right .panel-toggle:hover { background: #26374a; }
+.right .panel-toggle:focus-visible { outline: 2px solid #8ec5ff; outline-offset: 2px; }
+.panel-arrow::before { content: '▸'; color: var(--muted); }
+.panel-toggle[aria-expanded="true"] .panel-arrow::before { content: '▾'; }
+.panel-count, .panel-live { font-size: 11px; font-weight: 600; }
+.panel-live { color: var(--green); margin-left: auto; }
+.panel-count { color: #8ec5ff; border: 1px solid var(--border); border-radius: 10px; padding: 1px 6px; margin-left: auto; }
+.panel-live:not([hidden]) + .panel-count { margin-left: 0; }
+.right [hidden] { display: none !important; }
+.right[data-expanded="chat"] .observations-panel { flex: 0 0 auto; }
+.right[data-expanded="chat"] .observations-panel h2 { margin-bottom: 0; }
+.right[data-expanded="events"] .dialog-panel { flex: 0 1 auto; max-height: 42%; }
+.right[data-expanded="events"] #chat { flex: 0 1 auto; max-height: 20vh; }
+.right[data-expanded="events"] #chat > .entry:not(:last-child) { display: none; }
+.right[data-expanded="events"] #chat:empty { display: none; }
+.right #question textarea { min-height: 40px; max-height: 20vh; }
+@media (max-width: 850px) {
+  .right > section { min-height: 0; }
+  .right[data-expanded="chat"] .dialog-panel,
+  .right[data-expanded="events"] .observations-panel { min-height: 280px; }
+  .right[data-expanded="events"] .dialog-panel { max-height: none; }
+  .right[data-expanded="events"] #chat { max-height: 180px; }
+}

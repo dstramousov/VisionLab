@@ -5,7 +5,7 @@ if [[ ! -x .venv/bin/python ]]; then
     echo 'Create .venv and install requirements.txt first.' >&2
     exit 1
 fi
-if ! .venv/bin/python -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",8090)); s.close()' 2>/dev/null; then
+if ! .venv/bin/python -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",8090)); s.close()' 2>/dev/null; then
     echo 'Port 8090 unavailable. Use ./status or ./stop to check VisionLab.' >&2
     exit 1
 fi

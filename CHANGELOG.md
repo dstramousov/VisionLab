@@ -41,3 +41,21 @@
 ## v0.0.7
 
 - Request non-thinking JSON output for dialogue routing; log incomplete completion diagnostics.
+
+## 0.0.8
+
+- Local model catalog and camera-free image analysis.
+- Direct scene-question routing, socket reuse and cancellable video stream.
+- Experimental performance telemetry and per-model capabilities.
+
+## v0.0.9
+
+- Route SmolVLM2 prompts directly to image inference, without JSON command routing or dialogue history.
+- Show the selected photo filename after successful upload; use Russian file picker label.
+- Qwen retains validated command routing. SmolVLM2 does not execute control commands.
+
+## v0.0.10
+
+- Expand observations or dialogue using mutually exclusive panels; keep the latest exchange and composer visible in observation mode.
+- Preserve panel preference locally, show unread completed observations, and retain session history when switching.
+- Repair the v0.0.9 transition heading and validate release metadata before approval.

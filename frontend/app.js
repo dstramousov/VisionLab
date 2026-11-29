@@ -1,5 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
+let photoRevision=Date.now(), photoName="", photoUploading=false;
 let initialized = false, lastStamp = '', previousEvents = '', polling = false;
 async function api(path, body) {
   const res = await fetch('/api/'+path, body === undefined ? {cache:'no-store'} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -10,6 +11,8 @@ function actionButton(id, active, on, off, a, b) {
   const el=$(id); el.textContent=active?off:on; el.dataset.action=active?b:a; el.classList.toggle('active',active);
 }
 function loadSettings(s) {
+  $('model_id').replaceChildren(...s.models.map(m=>{const o=new Option(m.name+(m.supported?(m.installed?'':' — нет весов'):' — позже'),m.id);o.disabled=!m.supported||!m.installed;return o;}));
+  $('model_id').value=s.settings.model_id;
   $('camera').replaceChildren(...[...new Set([s.settings.camera,...s.devices])].map(v=>new Option(v,v)));
   $('camera').value=s.settings.camera; $('resolution').value=`${s.settings.width}x${s.settings.height}`;
   for(const k of ['fps','interval','prompt','max_tokens','temperature','change_threshold']) $(k).value=s.settings[k];
@@ -17,10 +20,79 @@ function loadSettings(s) {
 }
 async function save() {
   const [width,height]=$('resolution').value.split('x').map(Number);
-  await api('settings',{camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),prompt:$('prompt').value,save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
+  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),prompt:$('prompt').value,save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
 }
+// Panel preference is browser-local; neither switch changes the backend session.
+const panelStorageKey = 'visionlab.right-panel';
+let expandedPanel = 'chat';
+let unreadObservations = 0;
+let previousObservations = null;
+let expandedChatScroll = null;
+
+function updateUnreadBadge() {
+  const badge = $('observations-unread');
+  badge.hidden = unreadObservations === 0;
+  badge.textContent = unreadObservations > 99 ? '99+' : String(unreadObservations);
+  badge.setAttribute('aria-label', `Новых наблюдений: ${unreadObservations}`);
+}
+
+function selectPanel(panel, persist = true) {
+  if (panel !== 'chat' && panel !== 'events') return;
+  const chat = $('chat');
+  const changed = panel !== expandedPanel;
+  if (changed && expandedPanel === 'chat') {
+    expandedChatScroll = {
+      top: chat.scrollTop,
+      follow: chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40,
+    };
+  }
+  expandedPanel = panel;
+  $('right-panels').dataset.expanded = panel;
+  $('events-toggle').setAttribute('aria-expanded', String(panel === 'events'));
+  $('chat-toggle').setAttribute('aria-expanded', String(panel === 'chat'));
+  $('events').hidden = panel !== 'events';
+  if (panel === 'events') {
+    unreadObservations = 0;
+    $('events').scrollTop = $('events').scrollHeight;
+    if (changed) chat.scrollTop = chat.scrollHeight;
+  } else if (changed && expandedChatScroll) {
+    chat.scrollTop = expandedChatScroll.follow ? chat.scrollHeight : expandedChatScroll.top;
+  }
+  updateUnreadBadge();
+  if (persist) {
+    try { localStorage.setItem(panelStorageKey, panel); } catch (_) { /* Storage can be disabled. */ }
+  }
+}
+
+function initializePanels() {
+  let saved = 'chat';
+  try { saved = localStorage.getItem(panelStorageKey) || 'chat'; } catch (_) { /* Use default. */ }
+  selectPanel(saved === 'events' ? 'events' : 'chat', false);
+  $('events-toggle').onclick = () => selectPanel('events');
+  $('chat-toggle').onclick = () => selectPanel('chat');
+}
+
+function countObservations(events) {
+  // Count completed entries only; streaming updates are not additional observations.
+  const current = new Map();
+  for (const event of events) {
+    if (event.kind === 'question' || event.pending) continue;
+    const key = JSON.stringify(event);
+    current.set(key, (current.get(key) || 0) + 1);
+  }
+  if (current.size === 0) unreadObservations = 0;
+  if (previousObservations !== null && expandedPanel !== 'events') {
+    for (const [key, count] of current) {
+      unreadObservations += Math.max(0, count - (previousObservations.get(key) || 0));
+    }
+  }
+  previousObservations = current;
+  updateUnreadBadge();
+}
+
 function renderEvents(events) {
   const key=JSON.stringify(events); if(key===previousEvents)return; previousEvents=key;
+  countObservations(events);
   for(const id of ['events','chat']) {
     const pane=$(id); const opened = new Set([...pane.querySelectorAll('details[open]')].map(d=>d.dataset.key));
     const follow = pane.scrollHeight-pane.scrollTop-pane.clientHeight < 40;
@@ -30,6 +102,7 @@ function renderEvents(events) {
     for(const e of items) {
       const card=document.createElement('article');card.className='entry';
       const stamp=document.createElement('small');stamp.textContent=`${e.captured} · ${e.seconds} сек.`;card.append(stamp);
+      if(e.model_id)stamp.textContent+=' · '+e.model_id+(e.tokens_per_second==null?'':' · '+Number(e.tokens_per_second).toFixed(1)+' ток/с');
       if(e.kind==='question'){const q=document.createElement('div');q.className='question';q.textContent=e.question;card.append(q);}
       if(e.reasoning){const d=document.createElement('details');d.dataset.key=e.captured+e.kind;d.open=opened.has(d.dataset.key);const summary=document.createElement('summary');summary.textContent='Рассуждения';d.append(summary,document.createTextNode(e.reasoning));card.append(d);}
       const a=document.createElement('div');a.textContent=e.answer || (e.pending?'Анализируется…':'');card.append(a);pane.append(card);
@@ -62,8 +135,8 @@ function renderFocus(s) {
   $('trajectory').checked=s.attention.trajectory;
   if (![...$('verify-interval').options].some(o=>Number(o.value)===s.attention.verify_interval)) $('verify-interval').add(new Option(s.attention.verify_interval+' сек.',s.attention.verify_interval));
   $('verify-interval').value=String(s.attention.verify_interval);
-  $('find').disabled = !s.camera || !s.model || s.busy || s.auto;
-  $('track').disabled = $('find').disabled;
+  $('find').disabled = !s.source_ready || !s.model || s.busy || s.auto || !s.models.find(m=>m.id===s.settings.model_id)?.grounding;
+  $('track').disabled = $('find').disabled || !s.camera;
   $('refine').disabled = $('find').disabled || s.tracking || !f?.box;
   if (f?.refinement) $('focus-status').textContent += ' · уточнение: '+(states[f.refinement] || f.refinement);
   if (s.tracking) $('focus-status').textContent += ' · проверок: '+s.verifications+(f?.verification?' · '+f.verification:'');
@@ -80,20 +153,29 @@ async function refresh() {
     actionButton('cam',s.camera_active,'Включить камеру','Выключить камеру','camera-on','camera-off');
     actionButton('model',s.model_active,'Включить модель','Выключить модель','model-on','model-off');
     actionButton('auto',s.auto,'Начать анализ','Остановить анализ','auto-on','auto-off');
-    $('auto').disabled=!s.auto&&(!s.camera||!s.model||s.tracking); $('snapshot').disabled=!s.camera||!s.model||s.busy;
-    $('question').querySelector('button').disabled=!s.camera||!s.model||s.busy;
-    $('live').textContent=s.camera?'LIVE':'OFF';$('placeholder').hidden=s.camera;
-    if(s.camera&&!$('video').hasAttribute('src')) $('video').src='/api/stream';
-    if(!s.camera)$('video').removeAttribute('src');
+    $('observations-live').hidden = !s.auto;
+    $('auto').disabled=!s.auto&&(!s.camera||!s.model||s.tracking); $('snapshot').disabled=!s.source_ready||!s.model||s.busy;
+    $('question').querySelector('button').disabled=!s.source_ready||!s.model||s.busy;
+    $('live').textContent=s.static_image?'ФОТО':s.camera?'LIVE':'OFF';$('placeholder').hidden=s.source_ready;
+    const source=s.static_image?'/api/image?v='+photoRevision:s.camera?'/api/stream':'';
+    if(source && $('video').getAttribute('src')!==source) $('video').src=source;
+    if(!source)$('video').removeAttribute('src');
+    $('model_id').disabled=s.model_active||s.busy;
+    $('photo').disabled=$('photo-pick').disabled=s.camera_active||s.busy||photoUploading;
+    if(!s.static_image && !photoUploading) photoName='';
+    $('photo-name').textContent=s.static_image?(photoName||'Фотография загружена'):'Фотография не загружена';
+    $('source-title').textContent=s.static_image?'Тестовая фотография':'Живое изображение';
+    const spec=s.models.find(m=>m.id===$('model_id').value);
+    $('model-info').textContent=spec?`${spec.engine} · контекст ${spec.context} · ${spec.grounding?'поиск экспериментальный':'описание / вопросы'}`:'';
     if(s.last_time&&s.last_time!==lastStamp){lastStamp=s.last_time;$('last').src='/api/last?t='+Date.now();$('stamp').textContent=s.last_time;$('last-placeholder').hidden=true;}
-    $('status').textContent=`Камера: ${s.camera?'активна':'выключена'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
-    $('metrics').textContent=`FPS: ${s.fps}   ·   RAM свободно: ${s.ram} GiB   ·   VRAM занято / всего: ${s.gpu} MiB   ·   Анализ: ${s.busy?s.elapsed:s.duration} сек.`;
+    $('status').textContent=`Источник: ${s.static_image?'фото':s.camera?'камера':'выключен'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
+    $('metrics').textContent=`FPS: ${s.fps}   ·   RAM свободно: ${s.ram} GiB   ·   VRAM занято / всего: ${s.gpu} MiB   ·   Анализ: ${s.busy?s.elapsed:s.duration} сек. · ток/с: ${s.tokens_per_second == null?'—':Number(s.tokens_per_second).toFixed(1)}`;
     if(s.error)$('error').textContent=s.error;
     renderFocus(s);
     renderEvents(await api('events'));
   }catch(e){$('error').textContent=e.message;}finally{polling=false;}
 }
-for(const id of ['cam','model','auto','snapshot']) $(id).onclick=async()=>{try{$('error').textContent='';if(['camera-on','auto-on','snapshot'].includes($(id).dataset.action))await save();await api('control/'+$(id).dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
+for(const id of ['cam','model','auto','snapshot']) $(id).onclick=async()=>{try{$('error').textContent='';if(['camera-on','model-on','auto-on','snapshot'].includes($(id).dataset.action))await save();await api('control/'+$(id).dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('save').onclick=async()=>{try{await save();$('error').textContent='Настройки применены';}catch(e){$('error').textContent=e.message;}};
 $('question').onsubmit=async e=>{e.preventDefault();try{const text=$('text').value.trim();if(!text)return;await save();await api('question',{text});$('text').value='';await refresh();}catch(e){$('error').textContent=e.message;}};
 for (const id of ['mirror','vertical_flip']) $(id).onchange=async()=>{try{await save();await refresh();}catch(e){$('error').textContent=e.message;}};
@@ -104,6 +186,10 @@ $('focus-clear').onclick=async()=>{try{await api('focus/clear',{});await refresh
 $('focus-view').onclick=()=>{showFocus=!showFocus;if(showFocus)$('focus-image').src='/api/focus/frame?t='+Date.now();refresh();};
 $('refine').onclick=async()=>{try{await api('focus/refine',{});await refresh();}catch(e){$('error').textContent=e.message;}};
 for(const id of ['trajectory','verify-interval']) $(id).onchange=async()=>{try{await api('attention/settings',{trajectory:$('trajectory').checked,verify_interval:Number($('verify-interval').value)});await refresh();}catch(e){$('error').textContent=e.message;}};
-$('help').onclick=()=>$('manual').showModal();refresh();setInterval(refresh,1000);
+$('help').onclick=()=>$('manual').showModal();initializePanels();refresh();setInterval(refresh,1000);
 
 $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$('question').querySelector('button').disabled)$('question').requestSubmit();}});
+
+$('photo-pick').onclick=()=>$('photo').click();
+$('photo').onchange=async()=>{try{const file=$('photo').files[0];if(!file)return;photoUploading=true;$('photo-pick').disabled=true;$('error').textContent='';const res=await fetch('/api/image',{method:'POST',body:file});if(!res.ok){const data=await res.json();throw Error(data.detail||res.status);}photoName=file.name;photoRevision=Date.now();showFocus=false;await refresh();}catch(e){$('error').textContent=e.message;}finally{photoUploading=false;$('photo').value='';await refresh();}};
+$('model_id').onchange=async()=>{try{await save();await refresh();}catch(e){$('error').textContent=e.message;initialized=false;await refresh();}};

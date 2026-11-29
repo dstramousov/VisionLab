@@ -41,3 +41,25 @@ Initial control and observation panel.
 
 - Request non-thinking JSON output for dialogue routing; keep regular visual answers unchanged.
 - Report completion limits explicitly; reject incomplete or invalid commands.
+
+## v0.0.7 -> v0.0.8
+
+- Register nine local models; enable the four llama.cpp variants only.
+- Switch models by stopping the current model and selecting another without restarting backend.
+- Load a local JPEG/PNG for still-image experiments without a camera.
+- Bypass the command router for explicit scene questions; retain validated model routing for other prompts.
+- Fix port preflight reuse-address behavior; use a cancellable asynchronous video stream.
+- Display generation speed when provided by llama.cpp; log model identity in inference settings.
+- SmolVLM2 grounding, video sequences and other inference engines are not enabled yet.
+
+## v0.0.8 -> v0.0.9
+
+- Route SmolVLM2 prompts directly to image inference, without JSON command routing or dialogue history.
+- Show the selected photo filename after successful upload; use Russian file picker label.
+- Qwen retains validated command routing. SmolVLM2 does not execute control commands.
+
+## v0.0.9 -> v0.0.10
+
+- Expand observations or dialogue using mutually exclusive panels; keep the latest exchange and composer visible in observation mode.
+- Preserve panel preference locally, show unread completed observations, and retain session history when switching.
+- Repair the v0.0.9 transition heading and validate release metadata before approval.

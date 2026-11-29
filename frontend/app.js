@@ -359,8 +359,9 @@ async function refresh() {
     $('photo-clear').disabled=(!s.static_image&&!s.video_file)||s.busy||photoUploading;
     const media=s.video_file;
     const source=media?(media.playing?'/api/stream?file='+media.id:'/api/video/frame?id='+media.id+'&frame='+media.frame):s.static_image?'/api/image?v='+photoRevision:s.camera?'/api/stream':'';
-    if(source && $('video').getAttribute('src')!==source) $('video').src=source;
-    if(!source)$('video').removeAttribute('src');
+    const displaySource = liveKey && liveReady && realtimeWanted(s) ? '' : source;
+    if(displaySource && $('video').getAttribute('src')!==displaySource) $('video').src=displaySource;
+    if(!displaySource)$('video').removeAttribute('src');
     $('model_id').disabled=s.model_active||s.busy;
     $('photo').disabled=$('photo-pick').disabled=s.camera_active||s.busy||photoUploading;
     if(!s.static_image && !s.video_file && !photoUploading) photoName='';
@@ -376,13 +377,14 @@ async function refresh() {
     $('detect-auto').disabled=!s.detector_auto&&(!(s.camera||s.video_file)||!s.detector_ready);
     $('detect-auto').textContent=s.detector_auto?(media&&!media.playing?'Автодетекция · пауза (остановить)':'Остановить автодетекцию'):'Начать автодетекцию';
     $('detect-auto').classList.toggle('active',!!s.detector_auto);
-    $('detect-view').disabled=!s.detection;
-    $('detect-view').textContent=showDetection?(media?'Воспроизведение':'Живое видео'):'Кадр детекции';
+    const continuous=!!s.detector_auto&&(s.camera||media?.playing);
+    $('detect-view').disabled=!s.detection&&!continuous;
+    $('detect-view').textContent=continuous?(showDetection?'Без рамок':'Рамки LIVE'):(showDetection?(media?'Воспроизведение':'Живое видео'):'Кадр детекции');
     $('detect-result').textContent=s.detection?Object.entries(s.detection.counts).map(([label,n])=>`${label}: ${n}`).join(' · ')+` | ${s.detection.seconds} сек. · ${s.detection.device}`+(s.detection.video_position==null?'':` · кадр ${s.detection.video_frame+1} · ${formatTime(s.detection.video_position,true)}`)+(s.detector_busy?' · обновление…':''):s.detector_busy?'Детекция…':(s.detector_error||'');
     $('observations-live').hidden=!(s.auto||s.detector_auto)||(!!media&&!media.playing);
     if(s.last_time&&s.last_time!==lastStamp){lastStamp=s.last_time;$('last').src='/api/last?t='+Date.now();$('stamp').textContent=s.last_time;$('last-placeholder').hidden=true;}
     $('status').textContent=`Источник: ${media?'видеофайл':s.static_image?'фото':s.camera?'камера':'выключен'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nYOLOE: ${s.detector_ready?'готов':s.detector_active?'загрузка…':'выключен'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
-    $('metrics').textContent=`${workspaceMode==='video'||media?'FPS: '+s.fps+'   ·   ':''}RAM свободно: ${s.ram} GiB   ·   VRAM занято / всего: ${s.gpu} MiB   ·   Анализ: ${s.busy?s.elapsed:s.duration} сек. · YOLOE: ${s.detector_busy?'анализ…':(s.detector_duration??0)+' сек.'} · ток/с: ${s.tokens_per_second == null?'—':Number(s.tokens_per_second).toFixed(1)}`;
+    $('metrics').textContent=`${workspaceMode==='video'||media?'FPS: '+s.fps+'   ·   ':''}RAM свободно: ${s.ram} GiB   ·   VRAM занято / всего: ${s.gpu} MiB   ·   Анализ: ${s.busy?s.elapsed:s.duration} сек. · YOLOE: ${s.detector_busy?'анализ…':(s.detector_duration??0)+' сек.'}${s.detector_auto?` · Детектор FPS: ${s.detector_fps??0} · Трекер FPS: ${s.tracker_fps??0}`:''} · ток/с: ${s.tokens_per_second == null?'—':Number(s.tokens_per_second).toFixed(1)}`;
     if(s.error)$('error').textContent=s.error;
     renderFocus(s);
     renderDetection(s);
@@ -417,7 +419,7 @@ $('help').onclick=()=>$('manual').showModal();
 $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$('question').querySelector('button').disabled)$('question').requestSubmit();}});
 
 $('photo-pick').onclick=()=>$('photo').click();
-$('photo').onchange=async()=>{try{const file=$('photo').files[0];if(!file)return;photoUploading=true;$('photo-pick').disabled=true;$('error').textContent='';const isVideo=file.name.toLowerCase().endsWith('.mp4')||file.type==='video/mp4';const res=await fetch(isVideo?'/api/video?name='+encodeURIComponent(file.name):'/api/image',{method:'POST',body:file});if(!res.ok){const data=await res.json();throw Error(data.detail||res.status);}photoName=file.name;photoRevision=Date.now();showFocus=false;showDetection=true;setMode('photo');await refreshAfterAction();}catch(e){$('error').textContent=e.message;}finally{photoUploading=false;$('photo').value='';await refreshAfterAction();}};
+$('photo').onchange=async()=>{try{const file=$('photo').files[0];if(!file)return;photoUploading=true;stopLiveView();$('photo-pick').disabled=true;$('error').textContent='';const isVideo=file.name.toLowerCase().endsWith('.mp4')||file.type==='video/mp4';const res=await fetch(isVideo?'/api/video?name='+encodeURIComponent(file.name):'/api/image',{method:'POST',body:file});if(!res.ok){const data=await res.json();throw Error(data.detail||res.status);}photoName=file.name;photoRevision=Date.now();showFocus=false;showDetection=true;setMode('photo');await refreshAfterAction();}catch(e){$('error').textContent=e.message;}finally{photoUploading=false;$('photo').value='';await refreshAfterAction();}};
 $('model_id').onchange=async()=>{try{await save();loadSettings(await api('status'));await refresh();}catch(e){$('error').textContent=e.message;initialized=false;await refresh();}};
 
 $('detect-run').onclick=async()=>{try{
@@ -433,6 +435,7 @@ $('detect-clear').onclick=async()=>{try{await api('detect/clear',{});await refre
 // Browser-local workspace state. Switching sources never changes the engines.
 let workspaceMode = 'video', currentStatus = null, modeSwitching = false;
 let showDetection = true, detectionKey = '', visibleDetection = null, selectedDetection = null;
+let liveKey='', liveReady=false, liveController=null, liveURL=null, hoverBox=null;
 function storePreference(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) { /* Optional storage. */ }
 }
@@ -477,6 +480,7 @@ async function refreshAfterAction() {
 async function playerCommand(action,value={}) {
   if(playerChanging)return;
   playerChanging=true;
+  if(action!=='rate')stopLiveView();
   playerRevision++;
   try {
     $('error').textContent='';
@@ -515,7 +519,7 @@ function setMode(mode) {
 }
 async function switchMode(mode) {
   if(mode===workspaceMode||modeSwitching||photoUploading)return;
-  modeSwitching=true;
+  modeSwitching=true;stopLiveView();
   try {
     const s=await api('status');
     if(s.busy)throw Error('Дождитесь завершения запроса');
@@ -555,7 +559,7 @@ function showTooltip(item,index,event,rect) {
   if(!$('show-tooltips').checked)return;
   const tooltip=$('detection-tooltip'), img=$('detection-image'), viewport=$('viewport').getBoundingClientRect();
   const [x1,y1,x2,y2]=item.box;
-  tooltip.textContent=`Объект №${index+1} · YOLOE-11s\nКласс: ${item.label}\nУверенность: ${(item.confidence*100).toFixed(1)}%\nX: ${Math.round(x1*img.naturalWidth)} · Y: ${Math.round(y1*img.naturalHeight)}\nРазмер: ${Math.round((x2-x1)*img.naturalWidth)} × ${Math.round((y2-y1)*img.naturalHeight)} px`;
+  tooltip.textContent=`${item.track_id==null?'Объект №'+(index+1):'Трек #'+item.track_id} · YOLOE-11s\nКласс: ${item.label}\n${item.tracked?'Последняя детекция':'Уверенность'}: ${(item.confidence*100).toFixed(1)}%\nX: ${Math.round(x1*img.naturalWidth)} · Y: ${Math.round(y1*img.naturalHeight)}\nРазмер: ${Math.round((x2-x1)*img.naturalWidth)} × ${Math.round((y2-y1)*img.naturalHeight)} px`;
   tooltip.hidden=false;
   const bounds=rect.getBoundingClientRect();
   const x=(event.type==='focus'?bounds.left:event.clientX)-viewport.left+12;
@@ -570,23 +574,88 @@ function layoutOverlay() {
   const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
   Object.assign(svg.style,{left:(view.clientWidth-w)/2+'px',top:(view.clientHeight-h)/2+'px',width:w+'px',height:h+'px'});
   svg.setAttribute('viewBox',`0 0 ${w} ${h}`);
-  svg.replaceChildren();hideTooltip();
+  const realtime=!!visibleDetection.live;
+  if(!realtime){svg.replaceChildren();hideTooltip();hoverBox=null;}
+  const existing=new Map([...svg.querySelectorAll('rect')].map(rect=>[rect.dataset.key,rect]));
+  const keep=new Set();
   for(const [index,item] of (visibleDetection.detections||[]).entries()){
     const [x1,y1,x2,y2]=item.box, color=classColor(item.label);
-    const rect=document.createElementNS(svgNS,'rect');
-    for(const [key,value] of Object.entries({x:x1*w,y:y1*h,width:(x2-x1)*w,height:(y2-y1)*h,stroke:color,tabindex:0,'aria-label':`${item.label} ${(item.confidence*100).toFixed(1)}%`}))rect.setAttribute(key,value);
-    rect.addEventListener('pointerenter',e=>showTooltip(item,index,e,rect));
-    rect.addEventListener('pointerleave',hideTooltip);
-    rect.addEventListener('focus',e=>showTooltip(item,index,e,rect));
-    rect.addEventListener('blur',hideTooltip);
-    rect.classList.toggle('selected',selectedDetection===index);
-    rect.addEventListener('click',()=>{selectedDetection=selectedDetection===index?null:index;for(const [i,box] of [...svg.querySelectorAll('rect')].entries())box.classList.toggle('selected',i===selectedDetection);});
-    svg.append(rect);
-    if($('show-labels').checked){const text=document.createElementNS(svgNS,'text');text.setAttribute('x',x1*w+3);text.setAttribute('y',Math.min(h-2,y1*h+14));text.setAttribute('fill',color);text.textContent=item.label+($('show-confidence').checked?` ${(item.confidence*100).toFixed(0)}%`:'');svg.append(text);}
+    const key=String(item.track_id??index); keep.add(key);
+    let rect=existing.get(key);
+    if(!rect){
+      rect=document.createElementNS(svgNS,'rect');rect.dataset.key=key;
+      rect.addEventListener('pointerenter',e=>{hoverBox={key,event:e};showTooltip(rect.item,rect.index,e,rect);});
+      rect.addEventListener('pointermove',e=>{hoverBox={key,event:e};showTooltip(rect.item,rect.index,e,rect);});
+      rect.addEventListener('pointerleave',()=>{hoverBox=null;hideTooltip();});
+      rect.addEventListener('focus',e=>{hoverBox={key,event:e};showTooltip(rect.item,rect.index,e,rect);});
+      rect.addEventListener('blur',()=>{hoverBox=null;hideTooltip();});
+      rect.addEventListener('click',()=>{selectedDetection=selectedDetection===key?null:key;for(const box of svg.querySelectorAll('rect'))box.classList.toggle('selected',box.dataset.key===selectedDetection);});
+      svg.append(rect);
+    }
+    rect.item=item;rect.index=index;
+    for(const [name,value] of Object.entries({x:x1*w,y:y1*h,width:(x2-x1)*w,height:(y2-y1)*h,stroke:color,tabindex:0,'aria-label':`${item.label} ${(item.confidence*100).toFixed(1)}%`}))rect.setAttribute(name,value);
+    rect.classList.toggle('selected',selectedDetection===key);
+    if(hoverBox?.key===key){if(rect.matches(':hover,:focus'))showTooltip(item,index,hoverBox.event,rect);else{hoverBox=null;hideTooltip();}}
+  }
+  for(const [key,rect] of existing)if(!keep.has(key)){rect.remove();if(hoverBox?.key===key){hoverBox=null;hideTooltip();}}
+  for(const text of svg.querySelectorAll('text'))text.remove();
+  if($('show-labels').checked)for(const item of visibleDetection.detections||[]){
+    const [x,y]=item.box,text=document.createElementNS(svgNS,'text');text.setAttribute('x',x*w+3);text.setAttribute('y',Math.min(h-2,y*h+14));text.setAttribute('fill',classColor(item.label));text.textContent=item.label+($('show-confidence').checked?` ${(item.confidence*100).toFixed(0)}%`:'');svg.append(text);
   }
   svg.removeAttribute('hidden');
 }
+function realtimeWanted(s) {
+  return !!(s?.detector_auto && s.source_ready && (s.camera||s.video_file?.playing) && showDetection && !showFocus && !s.tracking);
+}
+function stopLiveView() {
+  if(!liveKey)return;
+  liveKey='';liveReady=false;liveController?.abort();liveController=null;
+  if(liveURL)URL.revokeObjectURL(liveURL);liveURL=null;
+  const img=$('detection-image');img.hidden=true;img.removeAttribute('src');
+  visibleDetection=null;selectedDetection=null;hoverBox=null;detectionKey='';
+  $('detection-overlay').replaceChildren();$('detection-overlay').setAttribute('hidden','');hideTooltip();
+}
+async function liveFrames(key,controller,source,epoch) {
+  let after=-1;
+  const valid=()=>liveKey===key && liveController===controller && realtimeWanted(currentStatus) && !photoUploading && !playerChanging && !modeSwitching;
+  try {
+    while(liveKey===key && liveController===controller){
+      if(!valid()){await new Promise(resolve=>setTimeout(resolve,25));continue;}
+      const res=await fetch('/api/detect/live?after='+after,{cache:'no-store',signal:controller.signal});
+      if(res.status===204){await new Promise(resolve=>setTimeout(resolve,18));continue;}
+      if(!res.ok)throw Error('Live frame HTTP '+res.status);
+      const data=await res.arrayBuffer(), length=new DataView(data).getUint32(0);
+      if(length>data.byteLength-4)throw Error('Invalid live frame');
+      const packet=JSON.parse(new TextDecoder().decode(data.slice(4,4+length)));
+      after=packet.revision;
+      if(!valid()||packet.source!==source||packet.epoch!==epoch)continue;
+      const url=URL.createObjectURL(new Blob([data.slice(4+length)],{type:'image/jpeg'}));
+      const image=new Image();image.id='detection-image';image.alt='Видео с сопровождением';image.src=url;
+      try {await image.decode();}catch(e){URL.revokeObjectURL(url);throw e;}
+      if(!valid()){URL.revokeObjectURL(url);continue;}
+      $('detection-image').replaceWith(image);
+      if(liveURL)URL.revokeObjectURL(liveURL);liveURL=url;
+      liveReady=true;visibleDetection={...packet,live:true};
+      $('video').hidden=true;$('video').removeAttribute('src');$('focus-image').hidden=true;
+      $('live').textContent='LIVE · ТРЕКИНГ';layoutOverlay();
+      $('detect-result').textContent=Object.entries(packet.counts).map(([label,n])=>`${label}: ${n}`).join(' · ')+(packet.video_frame==null?'':` | кадр ${packet.video_frame+1}`);
+      await new Promise(resolve=>setTimeout(resolve,8));
+    }
+  }catch(e){if(controller.signal.aborted)return;stopLiveView();$('error').textContent='Поток трекинга: '+e.message;}
+}
+function renderLiveView(s) {
+  const source=s.video_file?.id||'camera',epoch=s.source_epoch,key=`${source}:${epoch}`;
+  if(liveKey!==key){
+    stopLiveView();detectionKey='';visibleDetection=null;selectedDetection=null;hoverBox=null;
+    $('detection-image').hidden=true;$('detection-image').removeAttribute('src');
+    $('detection-overlay').replaceChildren();$('detection-overlay').setAttribute('hidden','');hideTooltip();
+    liveKey=key;liveController=new AbortController();liveFrames(key,liveController,source,epoch);
+  }
+  if(liveReady){$('detection-image').hidden=false;$('video').hidden=true;$('focus-image').hidden=true;$('live').textContent='LIVE · ТРЕКИНГ';}
+}
 function renderDetection(s) {
+  if(realtimeWanted(s)){renderLiveView(s);return;}
+  stopLiveView();
   const detection=s.detection,img=$('detection-image');
   if(!detection||!showDetection){
     detectionKey='';visibleDetection=null;selectedDetection=null;img.hidden=true;img.removeAttribute('src');$('detection-overlay').setAttribute('hidden','');hideTooltip();return;

@@ -118,3 +118,10 @@
 - Silent frame-based playback controls and shared current-frame API for detector, language model and tracking.
 - Detector snapshots identify their source video frame; seeking clears stale results. No automatic requests on paused video.
 - Video timing uses nominal FPS; overlay view shows exact sampled detector frames, not interpolated live boxes.
+
+## 0.0.21
+
+- Keep continuous video and asynchronous YOLOE separate; track multiple boxes with OpenCV sparse optical flow and class-aware IoU matching.
+- Deliver clean JPEG and matching track coordinates atomically; preserve SVG overlays, class colors and photo snapshot mode.
+- Add session-local track IDs, expiry and source reset guards; expose detector and tracker rates. Lower minimum detection interval to 0.1 seconds.
+- Preserve models, existing single-object CSRT and playback controls.

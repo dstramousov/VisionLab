@@ -32,6 +32,7 @@ from backend.generation import GenerationProfile, default_profile, repeated_suff
 from backend.attention import crop_region, restore_box, overlap
 from backend.tracking import pixel_box, create_tracker
 from backend.video import MAX_VIDEO_BYTES, VideoCommand, VideoPlayback
+from backend.multitracking import MultiTracker, gray_frame
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
@@ -152,6 +153,10 @@ class Lab:
         self.detector_duration = 0.0
         self.detector_auto: DetectorSchedule | None = None
         self.detector_next = 0.0
+        self.multi_tracker = MultiTracker()
+        self.frame_sequence = 0
+        self.live_revision = 0
+        self.detector_samples = deque(maxlen=120)
         self.tokens_per_second = None
         self.frame: bytes | None = None
         self.frame_time = ''
@@ -372,6 +377,15 @@ class Lab:
                         if epoch != self.orientation_epoch:
                             continue
                         self.frame = encoded.tobytes()
+                        self.frame_sequence += 1
+                        self.live_revision += 1
+                        if self.detector_auto:
+                            if playback is not None and not playback.playing:
+                                # EOF is a discontinuity for the live overlay, not for the file itself.
+                                self.clear_detection()
+                            else:
+                                lifetime = max(2.0, 3 * (self.detector_auto.interval + self.detector_duration))
+                                self.multi_tracker.advance(image, self.frame_sequence, now, lifetime)
                         if now - last_history >= 0.25:
                             self.history.append((now, self.frame))
                             last_history = now
@@ -792,6 +806,9 @@ class Lab:
         """Invalidate the detector snapshot while holding the state lock."""
         self.detection_revision += 1
         self.detection = self.detection_frame = None
+        self.multi_tracker.reset()
+        self.detector_samples.clear()
+        self.live_revision += 1
 
     def submit_detection(self, value: DetectionRequest) -> None:
         """Reserve the current frame for a one-shot detector job."""
@@ -805,10 +822,13 @@ class Lab:
             revision = self.detection_revision
             settings = self.settings.model_copy(deep=True)
             media = self.video_file.state() if self.video_file else None
-        threading.Thread(target=self.detect, args=(value, frame, stamp, revision, settings, media), daemon=True).start()
+            sequence = self.frame_sequence if self.detector_auto else None
+            source_gray = self.multi_tracker.gray if sequence == self.multi_tracker.sequence else None
+        threading.Thread(target=self.detect, args=(value, frame, stamp, revision, settings, media, sequence, source_gray), daemon=True).start()
 
     def detect(self, value: DetectionRequest, frame: bytes, stamp: str, revision: int,
-               settings: Settings, media: dict[str, Any] | None = None) -> None:
+               settings: Settings, media: dict[str, Any] | None = None,
+               sequence: int | None = None, source_gray: np.ndarray | None = None) -> None:
         """Run detection and publish counts plus the unmodified source frame."""
         start = time.monotonic()
         try:
@@ -828,9 +848,18 @@ class Lab:
             if media is not None:
                 event['video_frame'] = media['frame']
                 event['video_position'] = media['position']
+            if sequence is not None and source_gray is None:
+                decoded = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_COLOR)
+                if decoded is not None:
+                    source_gray = gray_frame(decoded)
             with self.lock:
                 if revision != self.detection_revision:
                     return
+                if (self.detector_auto and value == self.detector_auto.request
+                        and sequence is not None and source_gray is not None and elapsed <= 1.0):
+                    self.multi_tracker.reconcile(source_gray, sequence, items, time.monotonic())
+                    self.live_revision += 1
+                self.detector_samples.append(time.monotonic())
                 self.detection = {**event, 'counts': totals, 'revision': revision}
                 self.detection_frame = frame
                 self.detector_duration = elapsed
@@ -846,6 +875,8 @@ class Lab:
                 if revision == self.detection_revision:
                     self.detector_error = str(exc)
                     self.detector_auto = None
+                    self.multi_tracker.reset()
+                    self.live_revision += 1
         finally:
             with self.lock:
                 self.detector_busy = False
@@ -1001,7 +1032,7 @@ class Lab:
 
     def loop(self) -> None:
         next_at = 0.0
-        while not self.shutdown.wait(0.2):
+        while not self.shutdown.wait(0.05):
             with self.lock:
                 if self.video_file is not None and not self.video_file.playing:
                     continue
@@ -1064,7 +1095,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.20', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.21', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -1086,7 +1117,7 @@ def status() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError, IndexError):
         gpu = '—'
     with lab.lock:
-        return {'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
+        return {'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
 
 
 @app.post('/api/settings')
@@ -1181,6 +1212,7 @@ def detector_auto(value: DetectorSchedule) -> dict[str, bool]:
     with lab.lock:
         if lab.static_image or not lab.frame or not lab.detector_ready():
             raise HTTPException(409, 'Для автодетекции нужны видеопоток и готовый YOLOE')
+        lab.clear_detection()
         lab.detector_auto = value
         lab.detector_next = 0.0
     return {'ok': True}
@@ -1188,9 +1220,10 @@ def detector_auto(value: DetectorSchedule) -> dict[str, bool]:
 
 @app.post('/api/detect/auto/stop')
 def stop_detector_auto() -> dict[str, bool]:
-    """Stop scheduling new detector requests."""
+    """Stop scheduling and invalidate live tracking and outstanding results."""
     with lab.lock:
         lab.detector_auto = None
+        lab.clear_detection()
     return {'ok': True}
 
 
@@ -1201,6 +1234,31 @@ def clear_detection() -> dict[str, bool]:
         lab.detector_auto = None
         lab.clear_detection()
     return {'ok': True}
+
+
+@app.get('/api/detect/live')
+def live_detection(after: int = -1) -> Response:
+    """Return one atomic clean JPEG and matching tracked boxes, or no new frame.
+
+    Binary format: four-byte big-endian JSON length, UTF-8 JSON, then JPEG.
+    The client requests only the latest available frame; no playback queue.
+    """
+    with lab.lock:
+        media = lab.video_file
+        if (not lab.detector_auto or not lab.frame or lab.static_image
+                or (media is not None and not media.playing)):
+            return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+        if after == lab.live_revision:
+            return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+        tracks = lab.multi_tracker.packet() if lab.multi_tracker.sequence == lab.frame_sequence else []
+        metadata = {'revision': lab.live_revision, 'epoch': lab.orientation_epoch,
+                    'source': media.id if media else 'camera', 'detections': tracks,
+                    'counts': counts(tracks, lab.detector_auto.request.classes),
+                    'video_frame': media.index if media else None}
+        frame = lab.frame
+    header = json.dumps(metadata, separators=(',', ':')).encode('utf-8')
+    return Response(len(header).to_bytes(4, 'big') + header + frame,
+                    media_type='application/octet-stream', headers={'Cache-Control': 'no-store'})
 
 
 @app.get('/api/detect/frame')

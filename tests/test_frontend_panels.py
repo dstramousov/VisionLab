@@ -413,8 +413,50 @@ class PanelTest(unittest.TestCase):
             page.click('#video-play')
             page.wait_for_function("document.getElementById('video-play').title==='Пауза'")
             self.assertIn('/api/stream?file=movie', page.locator('#video').get_attribute('src'))
+            # Feed paired JPEG/track packets through the actual browser live-view code.
+            import base64
+            page.evaluate("""jpeg => {
+                window.liveTestRevision=1;
+                const bytes=Uint8Array.from(atob(jpeg), c=>c.charCodeAt(0));
+                const originalFetch=window.fetch;
+                window.fetch=async (path,options)=>{
+                    if(!path.startsWith('/api/detect/live?'))return originalFetch(path,options);
+                    const revision=window.liveTestRevision;
+                    if(Number(path.split('=').at(-1))===revision)return new Response(null,{status:204});
+                    const metadata={revision,epoch:testStatus.source_epoch,source:'movie',video_frame:revision,
+                        counts:{person:1},detections:[{track_id:42,label:'person',confidence:.9,tracked:true,
+                        box:[.1+revision*.03,.1,.4+revision*.03,.8]}]};
+                    const header=new TextEncoder().encode(JSON.stringify(metadata));
+                    const packet=new Uint8Array(4+header.length+bytes.length);
+                    new DataView(packet.buffer).setUint32(0,header.length);
+                    packet.set(header,4);packet.set(bytes,4+header.length);
+                    return new Response(packet,{status:200});
+                };
+                testStatus.detector_auto=true;testStatus.detector_ready=true;
+                return refresh();
+            }""", base64.b64encode(jpg).decode())
+            page.wait_for_function("liveReady && visibleDetection?.revision===1")
+            self.assertTrue(page.locator('#detection-image').is_visible())
+            self.assertFalse(page.locator('#video').is_visible())
+            self.assertIn('ТРЕКИНГ', page.locator('#live').inner_text())
+            rect=page.locator('#detection-overlay rect')
+            self.assertEqual(rect.get_attribute('data-key'),'42')
+            first_x=float(rect.get_attribute('x'))
+            page.evaluate("window.firstRect=document.querySelector('#detection-overlay rect');window.liveTestRevision=2")
+            page.wait_for_function("visibleDetection?.revision===2")
+            self.assertGreater(float(rect.get_attribute('x')),first_x)
+            self.assertTrue(page.evaluate("window.firstRect===document.querySelector('#detection-overlay rect')"))
+            rect.focus()
+            self.assertIn('Трек #42',page.locator('#detection-tooltip').inner_text())
+            page.click('#detect-view')
+            page.wait_for_function("!liveKey && document.getElementById('video').getAttribute('src')==='/api/stream?file=movie'")
+            page.click('#detect-view')
+            page.wait_for_function("liveReady && visibleDetection?.revision===2")
             page.click('#video-play')
             page.wait_for_function("document.getElementById('video-play').title==='Воспроизведение'")
+            self.assertFalse(page.locator('#detection-overlay').is_visible())
+            self.assertFalse(page.evaluate('!!liveKey'))
+            page.evaluate("testStatus.detector_auto=false")
             page.click('#video-next')
             page.wait_for_function("document.getElementById('video-seek').value==='1'")
             self.assertIn('frame=1', page.locator('#video').get_attribute('src'))

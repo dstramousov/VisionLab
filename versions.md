@@ -123,3 +123,10 @@ Initial control and observation panel.
 - Add local frame-based video playback, pause, stop, seeking, frame steps and playback rate.
 - Reuse the existing inference and tracking paths; invalidate stale results on media discontinuities and pause automatic sampling while playback is paused.
 - Preserve independent detector/model lifecycles, clean snapshot overlays and existing settings; add file API and regression tests.
+
+## v0.0.20 -> v0.0.21
+
+- Keep continuous video and asynchronous YOLOE separate; track multiple boxes with OpenCV sparse optical flow and class-aware IoU matching.
+- Deliver clean JPEG and matching track coordinates atomically; preserve SVG overlays, class colors and photo snapshot mode.
+- Add session-local track IDs, expiry and source reset guards; expose detector and tracker rates. Lower minimum detection interval to 0.1 seconds.
+- Preserve models, existing single-object CSRT and playback controls.

@@ -336,6 +336,61 @@ function renderSettingsIndicators(s) {
     s.detector_error || (s.detector_ready ? 'YOLOE готов' : s.detector_active ? 'YOLOE загружается' : 'YOLOE выключен'));
 }
 
+// Highlight only measured numeric values, without interpreting backend text as HTML.
+function renderMetrics(s, media) {
+  const groups = [];
+  function metric(label, value, unit='') {
+    const group = document.createElement('span');
+    group.className = 'metric';
+    group.append(label + ': ');
+    for (const part of String(value ?? '—').split(/(\d+(?:\.\d+)?)/)) {
+      if (!part) continue;
+      if (/^\d+(?:\.\d+)?$/.test(part)) {
+        const number = document.createElement('span');
+        number.className = 'metric-number';
+        number.textContent = part;
+        group.append(number);
+      } else group.append(part);
+    }
+    if (unit) group.append(' ' + unit);
+    groups.push(group);
+  }
+  if (workspaceMode==='video'||media) metric('FPS', s.fps);
+  metric('RAM свободно', s.ram, 'GiB');
+  metric('VRAM занято / всего', s.gpu, 'MiB');
+  metric('Анализ', s.busy?s.elapsed:s.duration, 'сек.');
+  metric('YOLOE', s.detector_busy?'анализ…':(s.detector_duration??0), s.detector_busy?'':'сек.');
+  if (s.detector_auto) {
+    metric('Детектор FPS', s.detector_fps??0);
+    metric('Трекер FPS', s.tracker_fps??0);
+  }
+  metric('ток/с', s.tokens_per_second == null?'—':Number(s.tokens_per_second).toFixed(1));
+  $('metrics').replaceChildren(...groups);
+}
+
+// Independent heartbeat: a slow inference or telemetry request must not block it.
+let healthPolling = false;
+async function checkBackend() {
+  if (healthPolling) return;
+  healthPolling = true;
+  const indicator = $('backend-health');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2000);
+  let online = false;
+  try {
+    const response = await fetch('/api/health', {cache:'no-store', signal:controller.signal});
+    online = response.ok && (await response.json()).ok === true;
+  } catch (_) {
+    // Network failure, invalid response or timeout means the backend is unavailable.
+  } finally {
+    clearTimeout(timeout);
+    indicator.dataset.state = online?'online':'offline';
+    const message = online?'Backend: доступен':'Backend: нет связи';
+    indicator.title = message;
+    indicator.setAttribute('aria-label', message);
+    healthPolling = false;
+  }
+}
 async function refresh() {
   if(polling)return; polling=true;
   const revision = dialogueRevision;
@@ -384,7 +439,7 @@ async function refresh() {
     $('observations-live').hidden=!(s.auto||s.detector_auto)||(!!media&&!media.playing);
     if(s.last_time&&s.last_time!==lastStamp){lastStamp=s.last_time;$('last').src='/api/last?t='+Date.now();$('stamp').textContent=s.last_time;$('last-placeholder').hidden=true;}
     $('status').textContent=`Источник: ${media?'видеофайл':s.static_image?'фото':s.camera?'камера':'выключен'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nYOLOE: ${s.detector_ready?'готов':s.detector_active?'загрузка…':'выключен'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
-    $('metrics').textContent=`${workspaceMode==='video'||media?'FPS: '+s.fps+'   ·   ':''}RAM свободно: ${s.ram} GiB   ·   VRAM занято / всего: ${s.gpu} MiB   ·   Анализ: ${s.busy?s.elapsed:s.duration} сек. · YOLOE: ${s.detector_busy?'анализ…':(s.detector_duration??0)+' сек.'}${s.detector_auto?` · Детектор FPS: ${s.detector_fps??0} · Трекер FPS: ${s.tracker_fps??0}`:''} · ток/с: ${s.tokens_per_second == null?'—':Number(s.tokens_per_second).toFixed(1)}`;
+    renderMetrics(s, media);
     if(s.error)$('error').textContent=s.error;
     renderFocus(s);
     renderDetection(s);
@@ -414,7 +469,6 @@ $('focus-clear').onclick=async()=>{try{await api('focus/clear',{});await refresh
 $('focus-view').onclick=()=>{showDetection=false;showFocus=!showFocus;if(showFocus)$('focus-image').src='/api/focus/frame?t='+Date.now();refresh();};
 $('refine').onclick=async()=>{try{await api('focus/refine',{});await refresh();}catch(e){$('error').textContent=e.message;}};
 for(const id of ['trajectory','verify-interval']) $(id).onchange=async()=>{try{await api('attention/settings',{trajectory:$('trajectory').checked,verify_interval:Number($('verify-interval').value)});await refresh();}catch(e){$('error').textContent=e.message;}};
-$('help').onclick=()=>$('manual').showModal();
 
 $('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$('question').querySelector('button').disabled)$('question').requestSubmit();}});
 
@@ -712,4 +766,4 @@ const savedWidths=readPreference('visionlab.split-widths',null);
 if(Array.isArray(savedWidths)&&savedWidths.length===2&&savedWidths.every(Number.isFinite))applyWidths(...savedWidths,false);
 window.addEventListener('resize',()=>{const widths=readPreference('visionlab.split-widths',null);if(Array.isArray(widths)&&widths.length===2&&widths.every(Number.isFinite))applyWidths(...widths,false);});
 setMode(readPreference('visionlab.workspace-mode','video')==='photo'?'photo':'video');
-initializePanels();initializeSettingsPanels();refresh();setInterval(refresh,1000);setInterval(pollPlayer,200);
+initializePanels();initializeSettingsPanels();refresh();setInterval(refresh,1000);setInterval(pollPlayer,200);checkBackend();setInterval(checkBackend,1000);

@@ -1095,7 +1095,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.21', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.22', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -1107,6 +1107,12 @@ async def local_only(request: Request, call_next):
     if origin and origin not in {'http://127.0.0.1:8090', 'http://localhost:8090'}:
         return Response(status_code=403)
     return await call_next(request)
+
+
+@app.get('/api/health')
+async def health() -> dict[str, bool]:
+    """Report backend reachability without model or resource checks."""
+    return {'ok': True}
 
 
 @app.get('/api/status')

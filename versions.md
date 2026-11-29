@@ -130,3 +130,9 @@ Initial control and observation panel.
 - Deliver clean JPEG and matching track coordinates atomically; preserve SVG overlays, class colors and photo snapshot mode.
 - Add session-local track IDs, expiry and source reset guards; expose detector and tracker rates. Lower minimum detection interval to 0.1 seconds.
 - Preserve models, existing single-object CSRT and playback controls.
+
+## v0.0.21 -> v0.0.22
+
+- Move existing telemetry to the right side of the header; highlight numeric values in orange and remove the footer.
+- Add an independent backend heartbeat with a bounded timeout and green/red status indicator.
+- Remove the help button and its dialog; keep all vision and playback functionality unchanged.

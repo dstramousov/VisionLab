@@ -6,12 +6,22 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from fastapi.testclient import TestClient
+
 from backend.app import app
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_backend_health(self) -> None:
+        """Heartbeat responds without initializing either inference engine."""
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        response = client.get('/api/health')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'ok': True})
+
     def test_version_metadata(self) -> None:
         version = (ROOT / 'VERSION').read_text().strip()
         headings = re.findall(r'^## (.+)$', (ROOT / 'versions.md').read_text(), re.M)

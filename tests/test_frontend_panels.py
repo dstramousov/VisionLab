@@ -53,8 +53,16 @@ class PanelTest(unittest.TestCase):
                     setItem: (key, value) => testStorage.set(key, value),
                 }}}});
                 const testStatus = {json.dumps(status)};
+                window.healthMode = 'online';
                 const testEvents = {json.dumps(events)};
                 window.fetch = async (path, options) => {{
+                    if (path === '/api/health') {{
+                        if (window.healthMode === 'offline') throw Error('Connection refused');
+                        if (window.healthMode === 'timeout') return new Promise((resolve, reject) => {{
+                            options.signal.addEventListener('abort', () => reject(Error('Timeout')), {{once:true}});
+                        }});
+                        return {{ok: true, json: async () => ({{ok: true}})}};
+                    }}
                     if (path === '/api/dialog/clear') {{
                         for (let i = testEvents.length - 1; i >= 0; i--) {{
                             if (testEvents[i].kind === 'question') testEvents.splice(i, 1);
@@ -492,4 +500,37 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(page.locator('#detector-indicator').get_attribute('data-state'), 'error')
             self.assertEqual(page.locator('#detector-indicator').get_attribute('title'), 'Test failure')
             self.assertEqual(page.locator('#model_id option').count(), 3)
+            # Header telemetry preserves measurements and frees the former footer.
+            page.evaluate("""async () => {
+                Object.assign(testStatus, {ram:29.1,gpu:'939, 8192',fps:29.8,
+                    detector_auto:true,detector_duration:0.08,detector_fps:2,tracker_fps:29.7,
+                    duration:1.23,tokens_per_second:140.5});
+                await refresh();
+            }""")
+            self.assertEqual(page.locator('footer, #help, #manual').count(), 0)
+            self.assertEqual(page.locator('header #metrics').count(), 1)
+            self.assertEqual(page.locator('#metrics .metric-number').all_text_contents(),
+                             ['29.8','29.1','939','8192','1.23','0.08','2','29.7','140.5'])
+            self.assertEqual(page.locator('#metrics .metric-number').first.evaluate(
+                'el=>getComputedStyle(el).color'), 'rgb(255, 171, 85)')
+            self.assertNotEqual(page.locator('#metrics .metric').first.evaluate(
+                'el=>getComputedStyle(el).color'), 'rgb(255, 171, 85)')
+            for width, height in ((1745,864),(1440,900),(1024,768)):
+                page.set_viewport_size({'width':width,'height':height})
+                self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+                self.assertAlmostEqual(page.locator('main').bounding_box()['y'] +
+                                       page.locator('main').bounding_box()['height'], height, delta=1)
+            # A failed heartbeat changes only the connectivity indicator, and recovers.
+            indicator = page.locator('#backend-health')
+            page.wait_for_function("document.getElementById('backend-health').dataset.state==='online'")
+            self.assertEqual(indicator.evaluate('el=>getComputedStyle(el).backgroundColor'), 'rgb(41, 199, 116)')
+            page.evaluate("async()=>{window.healthMode='offline';await checkBackend()}")
+            self.assertEqual(indicator.get_attribute('data-state'), 'offline')
+            self.assertEqual(indicator.evaluate('el=>getComputedStyle(el).backgroundColor'), 'rgb(239, 83, 80)')
+            page.evaluate("async()=>{window.healthMode='online';await checkBackend()}")
+            self.assertEqual(indicator.get_attribute('data-state'), 'online')
+            page.evaluate("async()=>{window.healthMode='timeout';await checkBackend()}")
+            self.assertEqual(indicator.get_attribute('data-state'), 'offline')
+            page.evaluate("async()=>{window.healthMode='online';await checkBackend()}")
+            self.assertEqual(indicator.get_attribute('data-state'), 'online')
             browser.close()

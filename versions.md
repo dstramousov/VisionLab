@@ -63,3 +63,9 @@ Initial control and observation panel.
 - Expand observations or dialogue using mutually exclusive panels; keep the latest exchange and composer visible in observation mode.
 - Preserve panel preference locally, show unread completed observations, and retain session history when switching.
 - Repair the v0.0.9 transition heading and validate release metadata before approval.
+
+## v0.0.10 -> v0.0.11
+
+- Use explicit grid rows for the right-panel accordion and highlight the expanded header.
+- Version frontend asset URLs to avoid mixing cached CSS or JavaScript with new HTML.
+- Verify actual panel geometry and asset loading over HTTP at desktop and narrow viewport sizes.

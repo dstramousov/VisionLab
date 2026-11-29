@@ -25,6 +25,9 @@ class ReleaseTest(unittest.TestCase):
         changelog = re.findall(r'^## v?(\d+\.\d+\.\d+)$', (ROOT / 'CHANGELOG.md').read_text(), re.M)
         self.assertEqual(changelog[-1], version)
         self.assertIn(f'v{version} · LLMLab Research', (ROOT / 'frontend/index.html').read_text())
+        html = (ROOT / 'frontend/index.html').read_text()
+        self.assertIn(f'href="style.css?v={version}"', html)
+        self.assertIn(f'src="app.js?v={version}"', html)
         self.assertEqual(app.version, version)
 
     def test_approval_rejects_malformed_last_heading(self) -> None:

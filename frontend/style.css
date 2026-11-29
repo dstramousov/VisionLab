@@ -19,7 +19,20 @@ main>aside, .center{min-height:0;min-width:0;overflow:auto}section{padding:9px;m
 #photo[hidden]{display:none}#photo-pick{display:block;width:100%;margin-top:4px}#photo-name{display:block;overflow-wrap:anywhere;margin-top:4px}
 
 /* Mutually exclusive right panels; the composer remains available in both modes. */
-.right > section { flex: 1 1 0; }
+/* Size the panels by explicit grid tracks, not their content or flex basis. */
+.right {
+  display: grid;
+  grid-column: auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+}
+.right[data-expanded="events"] {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.right > section { min-height: 0; min-width: 0; overflow: hidden; }
+.right > section > h2 { flex: none; }
 .right .panel-toggle {
   display: flex;
   align-items: center;
@@ -33,7 +46,12 @@ main>aside, .center{min-height:0;min-width:0;overflow:auto}section{padding:9px;m
   font-weight: 650;
   text-align: left;
 }
-.right .panel-toggle:hover { background: #26374a; }
+.right .panel-toggle[aria-expanded="true"] {
+  background: #26374a;
+  color: var(--text);
+}
+.right .panel-toggle[aria-expanded="false"] { color: var(--muted); }
+.right .panel-toggle:hover { background: #35516b; }
 .right .panel-toggle:focus-visible { outline: 2px solid #8ec5ff; outline-offset: 2px; }
 .panel-arrow::before { content: '▸'; color: var(--muted); }
 .panel-toggle[aria-expanded="true"] .panel-arrow::before { content: '▾'; }
@@ -42,17 +60,17 @@ main>aside, .center{min-height:0;min-width:0;overflow:auto}section{padding:9px;m
 .panel-count { color: #8ec5ff; border: 1px solid var(--border); border-radius: 10px; padding: 1px 6px; margin-left: auto; }
 .panel-live:not([hidden]) + .panel-count { margin-left: 0; }
 .right [hidden] { display: none !important; }
-.right[data-expanded="chat"] .observations-panel { flex: 0 0 auto; }
 .right[data-expanded="chat"] .observations-panel h2 { margin-bottom: 0; }
-.right[data-expanded="events"] .dialog-panel { flex: 0 1 auto; max-height: 42%; }
-.right[data-expanded="events"] #chat { flex: 0 1 auto; max-height: 20vh; }
+.right[data-expanded="events"] #chat { flex: 0 1 auto; max-height: min(16vh, 140px); }
 .right[data-expanded="events"] #chat > .entry:not(:last-child) { display: none; }
 .right[data-expanded="events"] #chat:empty { display: none; }
 .right #question textarea { min-height: 40px; max-height: 20vh; }
+.right[data-expanded="events"] #question textarea { height: 54px; resize: none; }
 @media (max-width: 850px) {
-  .right > section { min-height: 0; }
+  .right, .right[data-expanded="events"] { grid-template-rows: auto auto; }
   .right[data-expanded="chat"] .dialog-panel,
   .right[data-expanded="events"] .observations-panel { min-height: 280px; }
-  .right[data-expanded="events"] .dialog-panel { max-height: none; }
   .right[data-expanded="events"] #chat { max-height: 180px; }
+  .right[data-expanded="chat"] #chat,
+  .right[data-expanded="events"] #events { min-height: 220px; max-height: 50vh; }
 }

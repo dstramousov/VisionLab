@@ -752,7 +752,7 @@ async def lifespan(app: FastAPI):
         lab.model_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.10', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.11', lifespan=lifespan)
 
 
 @app.middleware('http')

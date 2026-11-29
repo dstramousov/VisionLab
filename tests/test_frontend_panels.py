@@ -35,9 +35,15 @@ class PanelTest(unittest.TestCase):
             page = browser.new_page(viewport={'width': 1440, 'height': 900})
 
             # Inline the real frontend and provide an isolated API/storage fixture.
-            html = (FRONTEND / 'index.html').read_text()
-            css = (FRONTEND / 'style.css').read_text()
-            js = (FRONTEND / 'app.js').read_text()
+            version = (FRONTEND.parent / 'VERSION').read_text().strip()
+            client = TestClient(app)
+            self.addCleanup(client.close)
+            html = client.get('/').text
+            css_response = client.get(f'/style.css?v={version}')
+            js_response = client.get(f'/app.js?v={version}')
+            self.assertEqual(css_response.status_code, 200)
+            self.assertEqual(js_response.status_code, 200)
+            css, js = css_response.text, js_response.text
             fixture = f"""
                 const testStorage = new Map();
                 Object.defineProperty(window, 'localStorage', {{value: {{
@@ -50,8 +56,8 @@ class PanelTest(unittest.TestCase):
                     path === '/api/status' ? testStatus : testEvents}});
                 window.setInterval = () => 0;
             """
-            html = html.replace('<link rel="stylesheet" href="style.css">', f'<style>{css}</style>')
-            html = html.replace('<script src="app.js"></script>', f'<script>{fixture}</script><script>{js}</script>')
+            html = html.replace(f'<link rel="stylesheet" href="style.css?v={version}">', f'<style>{css}</style>')
+            html = html.replace(f'<script src="app.js?v={version}"></script>', f'<script>{fixture}</script><script>{js}</script>')
             page.set_content(html)
             page.locator('#chat .entry').last.wait_for()
             self.assertFalse(page.locator('#events').is_visible())
@@ -82,6 +88,27 @@ class PanelTest(unittest.TestCase):
             page.evaluate("selectPanel('chat', false); initializePanels()")
             self.assertEqual(page.locator('#right-panels').get_attribute('data-expanded'), 'events')
             self.assertEqual(page.locator('#chat .entry:visible').count(), 1)
+            # Measure actual rendered heights and verify the composer stays inside the column.
+            for width, height in ((1728, 880), (1440, 900), (1024, 768), (900, 700)):
+                with self.subTest(width=width, height=height):
+                    page.set_viewport_size({'width': width, 'height': height})
+                    page.click('#chat-toggle')
+                    column = page.locator('#right-panels').bounding_box()
+                    observations = page.locator('#observations-panel').bounding_box()
+                    dialogue = page.locator('#dialog-panel').bounding_box()
+                    self.assertLess(observations['height'], 65)
+                    self.assertGreater(dialogue['height'], column['height'] * 0.85)
+                    self.assertEqual(page.locator('#chat .entry:visible').count(), 2)
+                    page.click('#events-toggle')
+                    observations = page.locator('#observations-panel').bounding_box()
+                    dialogue = page.locator('#dialog-panel').bounding_box()
+                    composer = page.locator('#question').bounding_box()
+                    self.assertGreater(observations['height'], column['height'] * 0.5)
+                    self.assertGreater(observations['height'], dialogue['height'])
+                    self.assertLessEqual(composer['y'] + composer['height'], column['y'] + column['height'])
+                    self.assertEqual(page.locator('#chat .entry:visible').count(), 1)
+                    self.assertEqual(page.locator('#text').input_value(), 'Draft')
+                    self.assertEqual(page.locator('#events-toggle').get_attribute('aria-expanded'), 'true')
             page.set_viewport_size({'width': 650, 'height': 800})
             self.assertTrue(page.locator('#text').is_visible())
             page.click('#chat-toggle')

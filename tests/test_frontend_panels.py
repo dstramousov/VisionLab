@@ -34,6 +34,7 @@ class PanelTest(unittest.TestCase):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=CHROMIUM, args=['--no-sandbox'])
             page = browser.new_page(viewport={'width': 1440, 'height': 900})
+            page.set_default_timeout(5000)
 
             # Inline the real frontend and provide an isolated API/storage fixture.
             version = (FRONTEND.parent / 'VERSION').read_text().strip()
@@ -59,6 +60,20 @@ class PanelTest(unittest.TestCase):
                             if (testEvents[i].kind === 'question') testEvents.splice(i, 1);
                         }}
                     }}
+                    if (path === '/api/control/camera-on') {{
+                        testStatus.camera = testStatus.camera_active = testStatus.source_ready = true;
+                    }}
+                    if (path === '/api/image' && options?.method === 'POST') {{
+                        testStatus.static_image = testStatus.source_ready = true;
+                        testStatus.photo_size = [400, 200];
+                    }}
+                    if (path === '/api/control/camera-off') {{
+                        testStatus.camera = testStatus.camera_active = testStatus.source_ready = false;
+                    }}
+                    if (path === '/api/image/clear') {{
+                        testStatus.static_image = testStatus.source_ready = false;
+                        testStatus.detection = null;
+                    }}
                     if (path === '/api/question') {{
                         const {{text}} = JSON.parse(options.body);
                         testEvents.push({{captured: 'new', kind: 'question', question: text,
@@ -79,6 +94,11 @@ class PanelTest(unittest.TestCase):
             """
             html = html.replace(f'<link rel="stylesheet" href="style.css?v={version}">', f'<style>{css}</style>')
             html = html.replace(f'<script src="app.js?v={version}"></script>', f'<script>{fixture}</script><script>{js}</script>')
+            import cv2
+            import numpy as np
+            jpg = cv2.imencode('.jpg', np.zeros((200, 400, 3), dtype=np.uint8))[1].tobytes()
+            page.route('http://vision.test/api/**', lambda route: route.fulfill(status=200, content_type='image/jpeg', body=jpg))
+            html = html.replace('<head>', '<head><base href="http://vision.test/">')
             page.set_content(html)
             page.locator('#chat .entry').last.wait_for()
             # Settings are independent; values survive collapse and restore.
@@ -248,22 +268,131 @@ class PanelTest(unittest.TestCase):
             self.assertTrue(page.locator('#chat-copy').is_disabled())
             page.click('#events-toggle')
             self.assertIn('Unrelated observation', page.locator('#events').inner_text())
-            # Detector is a distinct snapshot tool, not a dialogue model.
+            # Detector and language model can be ready at the same time.
             page.evaluate("""async () => {
-                testStatus.settings.model_id = 'yoloe';
-                testStatus.models.find(m => m.id === 'yoloe').installed = true;
+                testStatus.detector_ready = true;
+                testStatus.detector_active = true;
                 testStatus.static_image = true;
-                testStatus.detection = {revision: 7, counts: {person: 3, dog: 0}, seconds: 0.3, device: 'cuda:0'};
-                loadSettings(testStatus);
+                testStatus.detection = {revision: 7, counts: {person: 2, dog: 1}, seconds: 0.3, device: 'cuda:0', detections:[
+                    {label:'person',confidence:.9,box:[.1,.1,.3,.9]},
+                    {label:'person',confidence:.8,box:[.4,.1,.6,.9]},
+                    {label:'dog',confidence:.7,box:[.7,.4,.9,.9]}]};
                 await refresh();
             }""")
-            self.assertTrue(page.locator('#detector').is_visible())
+            page.locator('#detection-overlay rect').first.wait_for()
             self.assertTrue(page.locator('#detect-run').is_enabled())
-            self.assertTrue(page.locator('#question button').is_disabled())
+            self.assertTrue(page.locator('#question button').is_enabled())
             self.assertTrue(page.locator('#detection-image').is_visible())
-            self.assertIn('person: 3', page.locator('#detect-result').inner_text())
-            self.assertIn('dog: 0', page.locator('#detect-result').inner_text())
+            self.assertFalse(page.locator('#cam').is_visible())
+            self.assertFalse(page.locator('.bottom').is_visible())
+            self.assertTrue(page.locator('#photo-pick').is_visible())
+            self.assertIn('person: 2', page.locator('#detect-result').inner_text())
+            rects=page.locator('#detection-overlay rect')
+            self.assertEqual(rects.count(),3)
+            self.assertEqual(rects.nth(0).get_attribute('stroke'),rects.nth(1).get_attribute('stroke'))
+            self.assertNotEqual(rects.nth(0).get_attribute('stroke'),rects.nth(2).get_attribute('stroke'))
+            self.assertEqual(page.locator('#detection-overlay text').count(),0)
+            rects.first.focus()
+            self.assertIn('90.0%',page.locator('#detection-tooltip').inner_text())
+            self.assertIn('80 × 160 px',page.locator('#detection-tooltip').inner_text())
+            bounds=rects.first.bounding_box()
+            page.mouse.move(bounds['x']+bounds['width']/2,bounds['y']+1)
+            self.assertTrue(page.locator('#detection-tooltip').is_visible())
+            page.mouse.click(bounds['x']+bounds['width']/2,bounds['y']+1)
+            self.assertIn('selected',rects.first.get_attribute('class'))
+            # Verify the overlay uses the letterboxed image dimensions, not the viewport.
+            overlay = page.locator('#detection-overlay')
+            box = overlay.bounding_box()
+            self.assertAlmostEqual(box['width']/box['height'],2,delta=.02)
+            viewport=page.locator('#viewport').bounding_box()
+            self.assertAlmostEqual(box['x']+box['width']/2,viewport['x']+viewport['width']/2,delta=2)
+            old_center=viewport['width']
+            bar=page.locator('#split-right').bounding_box()
+            page.mouse.move(bar['x']+bar['width']/2,bar['y']+100)
+            page.mouse.down()
+            page.mouse.move(bar['x']+bar['width']/2+100,bar['y']+100,steps=5)
+            page.mouse.up()
+            self.assertGreater(page.locator('#viewport').bounding_box()['width'],old_center+80)
+            self.assertIsNotNone(page.evaluate("JSON.parse(localStorage.getItem('visionlab.split-widths'))"))
+            page.locator('#split-right').dblclick()
+            self.assertAlmostEqual(page.locator('#viewport').bounding_box()['width'],old_center,delta=2)
+            left=page.locator('#split-left').bounding_box()
+            page.mouse.move(left['x']+left['width']/2,left['y']+100)
+            page.mouse.down()
+            page.mouse.move(left['x']+left['width']/2-60,left['y']+100,steps=4)
+            page.mouse.up()
+            self.assertGreater(page.locator('#viewport').bounding_box()['width'],old_center+40)
+            page.locator('#split-left').dblclick()
+            page.click('#settings-detector-toggle')
+            page.uncheck('#show-boxes')
+            self.assertFalse(overlay.is_visible())
+            page.check('#show-boxes')
+            self.assertTrue(overlay.is_visible())
             page.evaluate("async () => {testStatus.detection = null; await refresh();}")
             self.assertFalse(page.locator('#detection-image').is_visible())
             self.assertTrue(page.locator('#detect-clear').is_disabled())
+            page.evaluate("async () => {testStatus.static_image=false; testStatus.camera=true;testStatus.camera_active=true; await refresh();}")
+            self.assertTrue(page.locator('#cam').is_visible())
+            self.assertTrue(page.locator('.bottom').is_visible())
+            self.assertFalse(page.locator('#photo-pick').is_visible())
+            page.click('#mode-photo')
+            page.wait_for_function("document.getElementById('mode-photo').getAttribute('aria-pressed')==='true'")
+            self.assertFalse(page.locator('#cam').is_visible())
+            self.assertFalse(page.evaluate('testStatus.camera_active'))
+            self.assertTrue(page.locator('#photo-pick').is_visible())
+            page.evaluate("async () => {testStatus.static_image=true;testStatus.source_ready=true; await refresh();}")
+            page.click('#mode-video')
+            page.wait_for_function("document.getElementById('mode-video').getAttribute('aria-pressed')==='true'")
+            self.assertFalse(page.evaluate('testStatus.static_image'))
+            self.assertTrue(page.locator('#cam').is_visible())
+            # Source controls exist exactly once, in the left section only.
+            for control in ('photo', 'photo-pick', 'photo-clear', 'photo-name', 'cam'):
+                self.assertEqual(page.locator(f'#{control}').count(), 1)
+                self.assertEqual(page.locator(f'#settings-source #{control}').count(), 1)
+                self.assertEqual(page.locator(f'#workspace #{control}').count(), 0)
+            self.assertTrue(page.locator('#emergency-clear').is_visible())
+            self.assertEqual(page.locator('#source-indicator').inner_text(), 'Выкл.')
+            page.click('#cam')
+            page.wait_for_function("document.getElementById('source-indicator').textContent === 'LIVE'")
+            page.click('#cam')
+            page.wait_for_function("testStatus.camera_active === false")
+            page.wait_for_function("document.getElementById('source-indicator').dataset.state === 'off'")
+            page.click('#cam')
+            page.wait_for_function("document.getElementById('source-indicator').textContent === 'LIVE'")
+            page.click('#mode-photo')
+            page.wait_for_function("document.getElementById('source-indicator').textContent === 'Нет фото'")
+            with page.expect_file_chooser() as chooser:
+                page.click('#photo-pick')
+            chooser.value.set_files({'name': 'test-source.jpg', 'mimeType': 'image/jpeg', 'buffer': jpg})
+            page.wait_for_function("document.getElementById('photo-name').textContent.includes('test-source.jpg')")
+            self.assertEqual(page.locator('#source-indicator').get_attribute('data-state'), 'ready')
+            self.assertTrue(page.locator('#detect-run').is_enabled())
+            self.assertTrue(page.locator('#question button').is_enabled())
+            self.assertFalse(page.locator('#cam').is_visible())
+            page.click('#photo-clear')
+            page.wait_for_function("document.getElementById('source-indicator').textContent === 'Нет фото'")
+            self.assertTrue(page.locator('#photo-clear').is_disabled())
+            # Header status is visible even while its section is collapsed.
+            page.evaluate("setSettingsPanels([], false)")
+            page.evaluate("""async () => {
+                testStatus.settings.model_id = 'smol22';
+                testStatus.model = false; testStatus.model_active = true;
+                testStatus.detector_ready = false; testStatus.detector_active = true;
+                await refresh();
+            }""")
+            for name in ('model', 'detector'):
+                self.assertTrue(page.locator(f'#{name}-indicator').is_visible())
+                self.assertEqual(page.locator(f'#{name}-indicator').get_attribute('data-state'), 'loading')
+            page.evaluate("""async () => {
+                testStatus.model = true; testStatus.detector_ready = true;
+                await refresh();
+            }""")
+            self.assertEqual(page.locator('#model-indicator').inner_text(), 'Smol 2.2B')
+            self.assertEqual(page.locator('#detector-indicator').inner_text(), 'YOLOE')
+            self.assertEqual(page.locator('#model-indicator').get_attribute('data-state'), 'ready')
+            self.assertEqual(page.locator('#detector-indicator').get_attribute('data-state'), 'ready')
+            page.evaluate("async () => {testStatus.detector_error='Test failure'; await refresh();}")
+            self.assertEqual(page.locator('#detector-indicator').get_attribute('data-state'), 'error')
+            self.assertEqual(page.locator('#detector-indicator').get_attribute('title'), 'Test failure')
+            self.assertEqual(page.locator('#model_id option').count(), 3)
             browser.close()

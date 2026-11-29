@@ -98,3 +98,15 @@ Initial control and observation panel.
 - Remove Moondream and Florence runtime adapters; install only YOLOE dependencies in the existing isolated environment.
 - Add explicit multi-object detection with English classes, confidence threshold, counts, snapshot boxes and observation events.
 - Keep one active inference engine; preserve the existing camera and CSRT workflow.
+
+## v0.0.16 -> v0.0.17
+
+- Separate photo and video workspaces; persist mode and resizable column widths.
+- Restore SmolVLM2 2.2B and run YOLOE independently on port 8085 with periodic snapshot detection.
+- Draw clean-frame detection overlays in the browser with dynamically assigned class colors and hover metadata.
+
+## v0.0.17 -> v0.0.18
+
+- Keep photo and camera controls in the left source section; preserve workspace modes and detection/attention actions.
+- Show source, autoanalysis, language model and YOLOE status in collapsible section headers.
+- Preserve existing model registry, inference, API, and settings behavior.

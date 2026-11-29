@@ -15,7 +15,7 @@ from backend.models import MODELS, catalog
 
 class ModelImageTest(unittest.TestCase):
     def test_registry(self) -> None:
-        self.assertEqual(len(MODELS), 3)
+        self.assertEqual(len(MODELS), 4)
         with TemporaryDirectory() as directory:
             root = Path(directory)
             for path in MODELS['smol500'].paths(root):
@@ -25,7 +25,7 @@ class ModelImageTest(unittest.TestCase):
             self.assertTrue(entries['smol500']['installed'])
             self.assertTrue(entries['yoloe']['supported'])
             self.assertFalse(entries['yoloe']['installed'])
-            self.assertEqual(sum(m['supported'] for m in entries.values()), 3)
+            self.assertEqual(sum(m['supported'] for m in entries.values()), 4)
 
     def test_direct_question(self) -> None:
         self.assertTrue(direct_question('Что ты сейчас видишь?'))
@@ -57,7 +57,7 @@ class ModelImageTest(unittest.TestCase):
 
     def test_smol_questions_bypass_router(self) -> None:
         lab = Lab()
-        for model_id in ('smol500',):
+        for model_id in ('smol500', 'smol22'):
             lab.settings.model_id = model_id
             with patch.object(lab, 'submit') as submit:
                 text = 'Что ты видишь на изображении?'

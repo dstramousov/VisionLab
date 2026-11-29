@@ -31,6 +31,7 @@ MODELS = {
     'qwen': ModelSpec('Qwen3.5 4B Q4_K_M', 'Qwen3.5-4B-Q4_K_M.gguf',
                       'mmproj-Qwen3.5-4B-BF16.gguf', context=8192, grounding=True),
     'smol500': smol('500M'),
+    'smol22': smol('2.2B', video=False),
     'yoloe': ModelSpec('YOLOE-11s', 'YOLOE/yoloe-11s-seg.pt', engine='Ultralytics'),
 }
 

@@ -1,4 +1,4 @@
-"""Validated detector contract and snapshot annotations."""
+"""Validated detector contract and snapshot results."""
 from collections import Counter
 import math
 
@@ -45,22 +45,9 @@ def counts(items: list[dict], classes: list[str]) -> dict[str, int]:
     return {label: totals[label] for label in classes}
 
 
-def annotate(frame: bytes, items: list[dict]) -> bytes:
-    """Draw normalized boxes on the exact submitted snapshot."""
-    import cv2
-    import numpy as np
-    image = cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if image is None:
-        raise ValueError('Invalid detector frame')
-    h, w = image.shape[:2]
-    for item in items:
-        x1, y1, x2, y2 = [round(v * (w - 1 if i % 2 == 0 else h - 1))
-                          for i, v in enumerate(item['box'])]
-        color = (80, 230, 80)
-        cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(image, f"{item['label']} {item['confidence']:.0%}",
-                    (x1, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
-    ok, encoded = cv2.imencode('.jpg', image)
-    if not ok:
-        raise ValueError('Cannot encode detector frame')
-    return encoded.tobytes()
+
+class DetectorSchedule(BaseModel):
+    """Bounded periodic detection configuration for a live source."""
+
+    request: DetectionRequest
+    interval: float = Field(default=1.0, ge=0.5, le=60)

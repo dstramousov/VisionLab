@@ -53,7 +53,7 @@ class NativeEngine:
 
 
 def serve(engine: NativeEngine) -> None:
-    """Expose health and serialized detection on the existing local port."""
+    """Expose health and serialized detection on the dedicated local port."""
     inference_lock = Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -89,7 +89,7 @@ def serve(engine: NativeEngine) -> None:
             self.end_headers()
             self.wfile.write(body)
 
-    ThreadingHTTPServer(('127.0.0.1', 8084), Handler).serve_forever()
+    ThreadingHTTPServer(('127.0.0.1', 8085), Handler).serve_forever()
 
 
 if __name__ == '__main__':

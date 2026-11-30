@@ -56,7 +56,9 @@ class DialogueToolsTest(unittest.TestCase):
 
     def test_smol_request_has_current_image(self) -> None:
         lab = Lab()
-        settings = lab.settings.model_copy(update={'model_id': 'smol500', 'save_observations': False})
+        from backend.generation import model_prompt
+        settings = lab.settings.model_copy(update={'model_id': 'smol500', 'save_observations': False,
+                                                  'prompt': model_prompt('smol500')})
         response = MagicMock()
         response.__enter__.return_value = response
         response.iter_lines.return_value = [b'data: {"choices":[{"delta":{"content":"Three people"},"finish_reason":"stop"}]}', b'data: [DONE]']
@@ -67,7 +69,7 @@ class DialogueToolsTest(unittest.TestCase):
         self.assertEqual(len(payload['messages']), 1)
         parts = payload['messages'][0]['content']
         self.assertEqual(base64.b64decode(parts[0]['image_url']['url'].split(',')[1]), b'actual-jpeg')
-        self.assertEqual(parts[1]['text'], 'How many people?')
+        self.assertEqual(parts[1]['text'], model_prompt('smol500') + '\nHow many people?')
         self.assertEqual(lab.events[-1]['answer'], 'Three people')
 
     def test_repetition_detector(self) -> None:

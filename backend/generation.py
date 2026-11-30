@@ -1,5 +1,35 @@
 """Model-specific generation defaults and conservative repetition detection."""
+from pathlib import Path
+
 from pydantic import BaseModel, Field
+
+
+PROMPT_DIR = Path(__file__).resolve().parents[1] / 'config' / 'prompts'
+
+
+def model_prompt(model_id: str) -> str:
+    """Read the configured instruction for a supported scene model.
+
+    Args:
+        model_id: Registered scene model identifier.
+
+    Returns:
+        Validated UTF-8 instruction text.
+
+    Raises:
+        ValueError: If the model or prompt file is invalid.
+    """
+    names = {'qwen': 'qwen.txt', 'smol500': 'smolvlm.txt', 'smol22': 'smolvlm.txt'}
+    if model_id not in names:
+        raise ValueError(f'Unknown scene model: {model_id}')
+    path = PROMPT_DIR / names[model_id]
+    try:
+        prompt = path.read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f'Cannot read prompt: {path}') from exc
+    if not 1 <= len(prompt) <= 4000:
+        raise ValueError(f'Prompt must contain 1–4000 characters: {path}')
+    return prompt
 
 
 class GenerationProfile(BaseModel):
@@ -15,9 +45,9 @@ class GenerationProfile(BaseModel):
 def default_profile(model_id: str) -> GenerationProfile:
     """Return defaults without overriding a previously saved profile."""
     if model_id == 'qwen':
-        return GenerationProfile(prompt='Описывай только наблюдаемые детали кадра. Отвечай по-русски. Не выдумывай события.', repeat_penalty=1.0)
+        return GenerationProfile(prompt=model_prompt(model_id), repeat_penalty=1.0)
     return GenerationProfile(max_tokens=256, temperature=0.2,
-                             prompt='Describe only visible facts. Do not speculate.')
+                             prompt=model_prompt(model_id))
 
 
 def repeated_suffix(text: str) -> bool:

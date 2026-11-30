@@ -154,3 +154,9 @@
 - Add non-destructive session journal clearing, copying and paginated SQLite archive browsing.
 - Optional local motion start, peak and end JPEG evidence with source-clock duration and separate region overlays.
 - Default motion evidence recording to off; preserve existing settings and models.
+
+## 0.0.27
+
+- Organize scene analysis, tracking, storage and diagnostics by subsystem; keep existing controls and APIs available.
+- Read model instructions from config/prompts/qwen.txt and smolvlm.txt; preserve legacy instructions locally and retain generation parameters.
+- Keep the legacy periodic Analyze switch until the event dispatcher replaces it; remove redundant combined stop control.

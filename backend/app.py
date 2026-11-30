@@ -28,7 +28,7 @@ from backend.grounding import parse_box
 from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question, question_fallback
 from backend.models import MODELS, catalog
 from backend.detection import DetectionRequest, DetectorSchedule, validate_detections, counts
-from backend.generation import GenerationProfile, default_profile, repeated_suffix
+from backend.generation import GenerationProfile, default_profile, model_prompt, repeated_suffix
 from backend.attention import crop_region, restore_box, overlap
 from backend.tracking import pixel_box, create_tracker
 from backend.video import MAX_VIDEO_BYTES, VideoCommand, VideoPlayback
@@ -83,7 +83,7 @@ class Settings(BaseModel):
     height: int = Field(ge=240, le=480)
     fps: int = Field(ge=15, le=60)
     interval: float = Field(ge=1, le=60)
-    prompt: str = Field(min_length=1, max_length=4000)
+    prompt: str = Field(default_factory=lambda: model_prompt("qwen"), min_length=1, max_length=4000)
     save_observations: bool = True
     save_frames: bool = False
     save_motion_frames: bool = False
@@ -118,6 +118,7 @@ class Lab:
         raw = json.loads((ROOT / 'config/default.json').read_text())
         self.root = Path(raw.pop('llmlab_root'))
         self.settings = Settings(**raw)
+        self.settings.prompt = model_prompt(self.settings.model_id)
         self.pending: dict[str, Any] | None = None
         self.view_revision = 0
         self.requested_view = "live"
@@ -189,6 +190,16 @@ class Lab:
                     raw['model_id'] = 'qwen'
                     profile = raw.get('generation_profiles', {}).get('qwen', default_profile('qwen').model_dump())
                     raw.update(profile)
+                # Preserve legacy UI instructions before replacing their authority with files.
+                backup = DATA / 'legacy-prompts.json'
+                legacy = {key: value.get('prompt') for key, value in raw.get('generation_profiles', {}).items()
+                          if isinstance(value, dict) and value.get('prompt')}
+                if raw.get('prompt'):
+                    legacy[raw['model_id']] = raw['prompt']
+                if legacy and not backup.exists():
+                    with backup.open('x', encoding='utf-8') as stream:
+                        json.dump(legacy, stream, ensure_ascii=False, indent=2)
+                raw['prompt'] = model_prompt(raw['model_id'])
                 self.settings = Settings.model_validate(raw)
             except (OSError, ValueError):
                 LOG.exception('Cannot load saved settings')
@@ -714,6 +725,10 @@ class Lab:
                 raise RuntimeError('Анализ уже выполняется')
             if not self.frame or not self.ready():
                 raise RuntimeError('Необходимы кадр и готовая модель')
+            try:
+                configured_prompt = model_prompt(self.settings.model_id)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
             region = None
             reference = None
             if kind == 'refine':
@@ -732,7 +747,7 @@ class Lab:
             self.error = ''
             frame, stamp = (source, source_stamp) if kind in ('refine', 'verify') else (self.frame, self.frame_time)
             self.last, self.last_time = frame, stamp
-            settings = self.settings.model_copy()
+            settings = self.settings.model_copy(update={"prompt": configured_prompt})
             epoch = self.orientation_epoch
             if kind in ('focus', 'track', 'refine'):
                 self.trajectory.clear()
@@ -768,11 +783,10 @@ class Lab:
             if settings.model_id.startswith('smol'):
                 # A small VLM receives the image and the question, not router JSON or a Russian system turn.
                 english = text if kind == 'question' else 'Briefly describe this image.'
-                if settings.prompt not in (default_profile('qwen').prompt, default_profile(settings.model_id).prompt):
-                    english = settings.prompt + '\n' + english
+                english = settings.prompt + '\n' + english
                 if kind == 'auto' and self.previous_frame is not None:
                     content = [image_part(self.previous_frame), image_part(frame),
-                               {'type': 'text', 'text': 'What visibly changed between these two images?'}]
+                               {'type': 'text', 'text': settings.prompt + '\nWhat visibly changed between these two images?'}]
                 else:
                     content = [image_part(frame), {'type': 'text', 'text': english}]
                 payload['messages'] = [{'role': 'user', 'content': content}]
@@ -1199,7 +1213,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.26', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.27', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -1239,12 +1253,17 @@ def settings(value: Settings) -> dict[str, bool]:
             raise HTTPException(409, "Сначала выключите модель и дождитесь завершения запроса")
         if lab.camera_thread and lab.camera_thread.is_alive() and any(getattr(old, k) != getattr(value, k) for k in ('camera', 'width', 'height', 'fps')):
             raise HTTPException(409, 'Остановите камеру перед сменой видеорежима')
+        try:
+            configured_prompt = model_prompt(value.model_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         fields = ('prompt', 'max_tokens', 'temperature', 'repeat_penalty', 'repeat_last_n')
         profiles = dict(old.generation_profiles)
-        profiles[old.model_id] = GenerationProfile(**{key: getattr(value, key) for key in fields})
+        profiles[old.model_id] = GenerationProfile(**{**{key: getattr(value, key) for key in fields}, 'prompt': old.prompt})
         if old.model_id != value.model_id:
             profile = profiles.get(value.model_id, default_profile(value.model_id))
             value = value.model_copy(update=profile.model_dump())
+        value = value.model_copy(update={'prompt': configured_prompt})
         profiles[value.model_id] = GenerationProfile(**{key: getattr(value, key) for key in fields})
         value = value.model_copy(update={'generation_profiles': profiles})
         temp = DATA / 'settings.tmp'

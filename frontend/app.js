@@ -15,12 +15,12 @@ function loadSettings(s) {
   $('model_id').value=s.settings.model_id;
   $('camera').replaceChildren(...[...new Set([s.settings.camera,...s.devices])].map(v=>new Option(v,v)));
   $('camera').value=s.settings.camera; $('resolution').value=`${s.settings.width}x${s.settings.height}`;
-  for(const k of ['fps','interval','prompt','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
+  for(const k of ['fps','interval','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
   for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','mirror','vertical_flip']) $(k).checked=s.settings[k];
 }
 async function save() {
   const [width,height]=$('resolution').value.split('x').map(Number);
-  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),prompt:$('prompt').value,save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
+  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
 }
 // Panel preference is browser-local; neither switch changes the backend session.
 const panelStorageKey = 'visionlab.right-panel';
@@ -75,7 +75,7 @@ function initializePanels() {
 
 // Settings sections are independent; keep unsaved controls mounted.
 const settingsPanelKey = 'visionlab.settings-panels';
-const settingsPanels = ['source', 'analysis', 'model', 'instruction', 'detector', 'motion', 'engineering'];
+const settingsPanels = ['source', 'model', 'detector', 'motion', 'tracking', 'storage', 'diagnostics'];
 
 function setSettingsPanels(panels, persist = true) {
   for (const key of settingsPanels) {
@@ -96,8 +96,9 @@ function toggleSettingsPanel(panel) {
 function initializeSettingsPanels() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(settingsPanelKey)); } catch (_) { /* Use default. */ }
-  const valid = Array.isArray(saved) && saved.every(key => settingsPanels.includes(key));
-  setSettingsPanels(valid ? saved : ['source'], false);
+  const legacy = {analysis: ['model', 'storage'], instruction: ['model'], engineering: ['tracking', 'diagnostics']};
+  const valid = Array.isArray(saved) && saved.every(key => typeof key === 'string' && (settingsPanels.includes(key) || Object.hasOwn(legacy, key)));
+  setSettingsPanels(valid ? [...new Set(saved.flatMap(key => legacy[key] || [key]))] : ['source'], false);
   for (const key of settingsPanels) {
     $(`settings-${key}-toggle`).onclick = () => toggleSettingsPanel(key);
   }
@@ -421,7 +422,6 @@ function renderFocus(s) {
   $('focus-status').textContent = f ? `${f.target} · ${states[f.state]} · ${f.live_box ? ' · px: '+f.live_box.join(', ') : ''}${s.tracking ? ' · потери: '+s.losses+' · повторы: '+s.retries : ''}` : 'Фокус не задан';
   $('focus-view').disabled = !f;
   $('focus-clear').disabled = !f;
-  $('emergency-clear').disabled = !f && !s.auto && !s.busy;
   $('trajectory').checked=s.attention.trajectory;
   if (![...$('verify-interval').options].some(o=>Number(o.value)===s.attention.verify_interval)) $('verify-interval').add(new Option(s.attention.verify_interval+' сек.',s.attention.verify_interval));
   $('verify-interval').value=String(s.attention.verify_interval);
@@ -536,7 +536,6 @@ async function refresh() {
     const s=await api('status'); if(!initialized){loadSettings(s);$('trajectory').checked=s.attention.trajectory;$('verify-interval').value=String(s.attention.verify_interval);initialized=true;}
     actionButton('cam',s.camera_active,'Включить камеру','Выключить камеру','camera-on','camera-off');
     actionButton('model',s.model_active,'Включить модель','Выключить модель','model-on','model-off');
-    actionButton('auto',s.auto,'Начать анализ','Остановить анализ','auto-on','auto-off');
     currentStatus = s;
     if(!modeSwitching && (s.static_image||s.video_file) && workspaceMode!=='photo') setMode('photo');
     else if(!modeSwitching && s.camera_active && workspaceMode!=='video') setMode('video');
@@ -544,7 +543,7 @@ async function refresh() {
     renderPlayer(s.video_file);
     dialogueBusy = s.busy;
     updateChatTools();
-    $('auto').disabled=!s.auto&&(!(s.camera||s.video_file?.playing)||!s.model||s.tracking); $('snapshot').disabled=!s.source_ready||!s.model||s.busy;
+    $('snapshot').disabled=!s.source_ready||!s.model||s.busy;
     $('question').querySelector('button').disabled=!s.source_ready||!s.model||s.busy;
     $('live').textContent=s.video_file?(s.video_file.playing?'PLAY':'ПАУЗА'):s.static_image?'ФОТО':s.camera?'LIVE':'OFF';$('placeholder').hidden=s.source_ready;
     $('placeholder').textContent=workspaceMode==='photo'?'Откройте фото или видео':'Камера выключена';
@@ -563,6 +562,7 @@ async function refresh() {
     renderSettingsIndicators(s);
     renderChatReadiness(s);
     const spec=s.models.find(m=>m.id===$('model_id').value);
+    $('prompt-file').textContent='config/prompts/'+($('model_id').value==='qwen'?'qwen.txt':'smolvlm.txt');
     $('model-info').textContent=spec?`${spec.engine} · ${spec.grounding?'поиск экспериментальный':'описание / вопросы'} · контекст ${spec.context}`:'';
     actionButton('detector-power',s.detector_active,'Включить детектор','Выключить детектор','detector-on','detector-off');
     $('detector-state').textContent=s.detector_error|| (s.detector_ready?'Готов':s.detector_active?'Загрузка…':'Выключен');
@@ -587,7 +587,7 @@ async function refresh() {
     if (revision === dialogueRevision) renderEvents(events);
   }catch(e){renderChatReadiness(null);$('error').textContent=e.message;}finally{polling=false;}
 }
-for(const id of ['cam','model','auto','snapshot']) $(id).onclick=async()=>{try{$('error').textContent='';if(['camera-on','model-on','auto-on','snapshot'].includes($(id).dataset.action))await save();await api('control/'+$(id).dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
+for(const id of ['cam','model','snapshot']) $(id).onclick=async()=>{try{$('error').textContent='';if(['camera-on','model-on','auto-on','snapshot'].includes($(id).dataset.action))await save();await api('control/'+$(id).dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('save').onclick=async()=>{try{await save();$('error').textContent='Настройки применены';}catch(e){$('error').textContent=e.message;}};
 $('question').onsubmit=async e=>{
   e.preventDefault();
@@ -604,7 +604,6 @@ $('question').onsubmit=async e=>{
 for (const id of ['mirror','vertical_flip']) $(id).onchange=async()=>{try{await save();await refresh();}catch(e){$('error').textContent=e.message;}};
 $('find').onclick=async()=>{try{showDetection=false;const text=$('target').value.trim();if(!text)throw Error('Введите название объекта');await save();await api('focus',{text});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('track').onclick=async()=>{try{showDetection=false;const text=$('target').value.trim();if(!text)throw Error('Введите название объекта');await save();await api('track',{text});showFocus=false;await refresh();}catch(e){$('error').textContent=e.message;}};
-$('emergency-clear').onclick=async()=>{try{await api('control/auto-off',{});await api('focus/clear',{});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('focus-clear').onclick=async()=>{try{await api('focus/clear',{});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('focus-view').onclick=()=>{showDetection=false;showFocus=!showFocus;if(showFocus)$('focus-image').src='/api/focus/frame?t='+Date.now();refresh();};
 $('refine').onclick=async()=>{try{await api('focus/refine',{});await refresh();}catch(e){$('error').textContent=e.message;}};
@@ -829,7 +828,7 @@ function renderQuickControls(s) {
     motion: [!!motion?.enabled && temporal, !temporal],
     yolo: [temporal ? !!s.detector_auto : !!s.detection && showDetection, !s.source_ready || !s.detector_ready],
     track: [!!s.detector_auto && s.multi_tracking_enabled !== false, !temporal || !s.detector_auto],
-    analyze: [!!s.auto, $('auto').disabled],
+    analyze: [!!s.auto, !s.auto && (!(s.camera||s.video_file?.playing)||!s.model||s.tracking)],
   };
   for (const [name,[checked,disabled]] of Object.entries(states)) {
     const control=$('quick-'+name);
@@ -852,7 +851,7 @@ async function quickAction(name,checked) {
       else if(checked!==!!currentStatus.detector_auto)await $('detect-auto').onclick();
     }
     if(name==='track')await api('track/multi/'+checked,{});
-    if(name==='analyze'&&checked!==!!currentStatus.auto)await $('auto').onclick();
+    if(name==='analyze'&&checked!==!!currentStatus.auto){if(checked)await save();await api('control/auto-'+(checked?'on':'off'),{});}
   }catch(e){$('error').textContent=e.message;}
   finally{quickBusy=false;await refreshAfterAction();}
 }

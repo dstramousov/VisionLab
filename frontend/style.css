@@ -208,8 +208,8 @@ header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
 .quick-controls label:has(input:checked) {color:var(--green);}
 .quick-controls label:has(input:disabled) {opacity:.5;}
 .quick-controls input {margin:0;}
-#settings-engineering .bottom {display:block;max-height:none;margin-top:8px;}
-#settings-engineering .bottom section {margin-top:6px;}
+#settings-diagnostics .bottom {display:block;max-height:none;margin-top:8px;}
+#settings-diagnostics .bottom section {margin-top:6px;}
 #settings-detector .detector-actions {flex-wrap:wrap;}
 #motion-overlay {position:absolute;pointer-events:none;z-index:1;}
 #motion-overlay rect {fill:none;stroke:#ff9b55;stroke-dasharray:6 4;stroke-width:2;vector-effect:non-scaling-stroke;}

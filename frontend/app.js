@@ -413,10 +413,11 @@ async function refresh() {
     $('placeholder').textContent=workspaceMode==='photo'?'Откройте фото или видео':'Камера выключена';
     $('photo-clear').disabled=(!s.static_image&&!s.video_file)||s.busy||photoUploading;
     const media=s.video_file;
-    const source=media?(media.playing?'/api/stream?file='+media.id:'/api/video/frame?id='+media.id+'&frame='+media.frame):s.static_image?'/api/image?v='+photoRevision:s.camera?'/api/stream':'';
+    const source=media?(media.playing?'/api/stream?file='+media.id:'/api/video/frame?id='+media.id+'&frame='+media.frame):s.static_image?'/api/image?v='+photoRevision:'';
     const displaySource = liveKey && liveReady && realtimeWanted(s) ? '' : source;
+    if(!s.camera || displaySource)stopCameraPreview();
     if(displaySource && $('video').getAttribute('src')!==displaySource) $('video').src=displaySource;
-    if(!displaySource)$('video').removeAttribute('src');
+    if(!displaySource&&!s.camera)$('video').removeAttribute('src');
     $('model_id').disabled=s.model_active||s.busy;
     $('photo').disabled=$('photo-pick').disabled=s.camera_active||s.busy||photoUploading;
     if(!s.static_image && !s.video_file && !photoUploading) photoName='';
@@ -443,6 +444,7 @@ async function refresh() {
     if(s.error)$('error').textContent=s.error;
     renderFocus(s);
     renderDetection(s);
+    renderCameraPreview(s);
     const events = await api('events');
     if (revision === dialogueRevision) renderEvents(events);
   }catch(e){$('error').textContent=e.message;}finally{polling=false;}
@@ -490,6 +492,90 @@ $('detect-clear').onclick=async()=>{try{await api('detect/clear',{});await refre
 let workspaceMode = 'video', currentStatus = null, modeSwitching = false;
 let showDetection = true, detectionKey = '', visibleDetection = null, selectedDetection = null;
 let liveKey='', liveReady=false, liveController=null, liveURL=null, hoverBox=null;
+// Camera preview uses bounded latest-frame requests instead of a persistent MJPEG image.
+let cameraPreview = null;
+const cameraWait = ms => new Promise(resolve => setTimeout(resolve, ms));
+function stopCameraPreview() {
+  const preview = cameraPreview;
+  if (!preview) return;
+  cameraPreview = null;
+  preview.controller.abort();
+  if (preview.url) {
+    if ($('video').getAttribute('src') === preview.url) $('video').removeAttribute('src');
+    URL.revokeObjectURL(preview.url);
+  }
+}
+function cameraPreviewWanted(s) {
+  return !!(s?.camera && !s.static_image && !s.video_file && workspaceMode === 'video' && !$('video').hidden);
+}
+function cameraPreviewMessage(preview) {
+  if (!preview.url) {
+    $('placeholder').textContent = preview.stalled ? 'Нет новых кадров камеры · повтор подключения…' : 'Получение кадра камеры…';
+    $('placeholder').hidden = false;
+  }
+  if (preview.stalled) $('live').textContent = 'НЕТ КАДРОВ';
+}
+async function cameraPreviewLoop(preview) {
+  const {controller, epoch} = preview;
+  const valid = () => cameraPreview === preview && !controller.signal.aborted &&
+    currentStatus?.source_epoch === epoch && cameraPreviewWanted(currentStatus);
+  let after = -1, lastFrame = performance.now();
+  while (valid()) {
+    const started = performance.now();
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]);
+      const res = await fetch(`/api/camera/frame?epoch=${epoch}&after=${after}`, {cache:'no-store', signal});
+      if (!valid()) break;
+      if (res.status !== 204) {
+        if (!res.ok) throw Error('Camera frame HTTP '+res.status);
+        const header = res.headers.get('X-Frame-Sequence');
+        const sequence = Number(header);
+        if (header === null || !Number.isSafeInteger(sequence) || sequence < 0 || sequence === after) throw Error('Invalid camera frame sequence');
+        const blob = await res.blob();
+        if (!valid()) break;
+        const url = URL.createObjectURL(blob);
+        const image = new Image();
+        image.src = url;
+        try { await image.decode(); } catch (error) { URL.revokeObjectURL(url); throw error; }
+        if (!valid()) { URL.revokeObjectURL(url); break; }
+        $('video').src = url;
+        if (preview.url) URL.revokeObjectURL(preview.url);
+        preview.url = url;
+        after = sequence;
+        lastFrame = performance.now();
+        preview.stalled = false;
+        $('placeholder').hidden = true;
+        $('live').textContent = 'LIVE';
+      }
+    } catch (_) {
+      if (!valid()) break;
+      await cameraWait(100);
+    }
+    if (!valid()) break;
+    if (performance.now() - lastFrame >= 2000) {
+      preview.stalled = true;
+      if (preview.url) {
+        $('video').removeAttribute('src');
+        URL.revokeObjectURL(preview.url);
+        preview.url = null;
+      }
+      cameraPreviewMessage(preview);
+    }
+    // At most one request in flight; skip older frames instead of queuing them.
+    await cameraWait(Math.max(5, 1000 / Math.max(1, currentStatus?.settings?.fps || 30) - (performance.now() - started)));
+  }
+  if (cameraPreview === preview) stopCameraPreview();
+}
+function renderCameraPreview(s) {
+  if (!cameraPreviewWanted(s)) { stopCameraPreview(); return; }
+  if (!cameraPreview || cameraPreview.epoch !== s.source_epoch) {
+    stopCameraPreview();
+    $('video').removeAttribute('src');
+    cameraPreview = {epoch:s.source_epoch, controller:new AbortController(), url:null, stalled:false};
+    cameraPreviewLoop(cameraPreview);
+  }
+  cameraPreviewMessage(cameraPreview);
+}
 function storePreference(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) { /* Optional storage. */ }
 }

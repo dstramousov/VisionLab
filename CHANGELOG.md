@@ -131,3 +131,8 @@
 - Move existing telemetry to the right side of the header; highlight numeric values in orange and remove the footer.
 - Add an independent backend heartbeat with a bounded timeout and green/red status indicator.
 - Remove the help button and its dialog; keep all vision and playback functionality unchanged.
+
+## 0.0.23
+
+- Replace the raw camera preview with bounded latest-JPEG requests, source epoch checks and automatic retries; report missing fresh frames.
+- Keep the MJPEG endpoint for diagnostics and preserve file playback and detector overlays.

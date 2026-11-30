@@ -1095,7 +1095,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.22', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.23', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -1523,6 +1523,29 @@ def video_frame(id: str, frame: int) -> Response:
                     headers={'Cache-Control': 'no-store'})
 
 
+@app.get('/api/camera/frame')
+def camera_preview(epoch: int, after: int = -1) -> Response:
+    """Return the newest camera JPEG without buffering or crossing source epochs.
+
+    Args:
+        epoch: Source generation reported by the status endpoint.
+        after: Last frame sequence received by this client.
+
+    Returns:
+        A JPEG with its sequence header, or HTTP 204 if no new frame exists.
+    """
+    headers = {'Cache-Control': 'no-store'}
+    with lab.lock:
+        if (lab.static_image or lab.video_file is not None or lab.camera_stop.is_set()
+                or not lab.camera_thread or not lab.camera_thread.is_alive()
+                or epoch != lab.orientation_epoch or lab.frame is None
+                or after == lab.frame_sequence):
+            return Response(status_code=204, headers=headers)
+        frame = lab.track_frame if lab.tracking and lab.track_frame else lab.frame
+        headers['X-Frame-Sequence'] = str(lab.frame_sequence)
+    return Response(frame, media_type='image/jpeg', headers=headers)
+
+
 @app.get('/api/stream')
 def stream(file: str | None = None) -> StreamingResponse:
     async def frames():
@@ -1543,7 +1566,8 @@ def stream(file: str | None = None) -> StreamingResponse:
                 previous = frame
                 yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame + b'\r\n'
             await asyncio.sleep(1 / 60 if playback is not None else 1 / 30)
-    return StreamingResponse(frames(), media_type='multipart/x-mixed-replace; boundary=frame')
+    return StreamingResponse(frames(), media_type='multipart/x-mixed-replace; boundary=frame',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 
 
 app.mount('/', StaticFiles(directory=ROOT / 'frontend', html=True), name='frontend')

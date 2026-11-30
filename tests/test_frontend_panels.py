@@ -2,6 +2,7 @@
 
 Requires Playwright and a Chromium executable; no camera or model is used.
 """
+import base64
 import json
 import shutil
 import unittest
@@ -54,6 +55,8 @@ class PanelTest(unittest.TestCase):
                 }}}});
                 const testStatus = {json.dumps(status)};
                 window.healthMode = 'online';
+                window.cameraSequence = 0;
+                window.cameraPayload = '';
                 const testEvents = {json.dumps(events)};
                 window.fetch = async (path, options) => {{
                     if (path === '/api/health') {{
@@ -63,6 +66,12 @@ class PanelTest(unittest.TestCase):
                         }});
                         return {{ok: true, json: async () => ({{ok: true}})}};
                     }}
+                    if (path.startsWith('/api/camera/frame?')) {{
+                        const params = new URL(path, 'http://vision.test').searchParams;
+                        if (!testStatus.camera || !cameraPayload || Number(params.get('after')) === cameraSequence || Number(params.get('epoch')) !== testStatus.source_epoch)
+                            return new Response(null, {{status:204}});
+                        return new Response(Uint8Array.from(atob(cameraPayload), c => c.charCodeAt(0)), {{headers:{{'X-Frame-Sequence':String(cameraSequence),'Content-Type':'image/jpeg'}}}});
+                    }}
                     if (path === '/api/dialog/clear') {{
                         for (let i = testEvents.length - 1; i >= 0; i--) {{
                             if (testEvents[i].kind === 'question') testEvents.splice(i, 1);
@@ -70,6 +79,7 @@ class PanelTest(unittest.TestCase):
                     }}
                     if (path === '/api/control/camera-on') {{
                         testStatus.camera = testStatus.camera_active = testStatus.source_ready = true;
+                        testStatus.source_epoch++;
                     }}
                     if (path === '/api/image' && options?.method === 'POST') {{
                         testStatus.static_image = testStatus.source_ready = true;
@@ -102,6 +112,7 @@ class PanelTest(unittest.TestCase):
                     }}
                     if (path === '/api/control/camera-off') {{
                         testStatus.camera = testStatus.camera_active = testStatus.source_ready = false;
+                        testStatus.source_epoch++;
                     }}
                     if (path === '/api/image/clear') {{
                         testStatus.static_image = testStatus.source_ready = false;
@@ -385,11 +396,24 @@ class PanelTest(unittest.TestCase):
                 self.assertEqual(page.locator(f'#workspace #{control}').count(), 0)
             self.assertTrue(page.locator('#emergency-clear').is_visible())
             self.assertEqual(page.locator('#source-indicator').inner_text(), 'Выкл.')
+            page.evaluate("payload => {window.cameraPayload=payload;window.cameraSequence=1;}", base64.b64encode(jpg).decode())
             page.click('#cam')
             page.wait_for_function("document.getElementById('source-indicator').textContent === 'LIVE'")
+            page.wait_for_function("cameraPreview?.url && document.getElementById('video').naturalWidth === 400")
+            first_url = page.locator('#video').get_attribute('src')
+            white = cv2.imencode('.jpg', np.full((100, 200, 3), 255, np.uint8))[1].tobytes()
+            page.evaluate("payload => {window.cameraPayload=payload;window.cameraSequence=2;}", base64.b64encode(white).decode())
+            page.wait_for_function("document.getElementById('video').naturalWidth === 200")
+            self.assertNotEqual(page.locator('#video').get_attribute('src'), first_url)
+            page.wait_for_function("cameraPreview?.stalled && document.getElementById('live').textContent === 'НЕТ КАДРОВ'")
+            self.assertIsNone(page.locator('#video').get_attribute('src'))
+            page.evaluate("payload => {window.cameraPayload=payload;window.cameraSequence=3;}", base64.b64encode(jpg).decode())
+            page.wait_for_function("cameraPreview?.url && !cameraPreview.stalled && document.getElementById('video').naturalWidth === 400")
             page.click('#cam')
             page.wait_for_function("testStatus.camera_active === false")
             page.wait_for_function("document.getElementById('source-indicator').dataset.state === 'off'")
+            self.assertIsNone(page.locator('#video').get_attribute('src'))
+            self.assertIsNone(page.evaluate("cameraPreview"))
             page.click('#cam')
             page.wait_for_function("document.getElementById('source-indicator').textContent === 'LIVE'")
             page.click('#mode-photo')
@@ -422,7 +446,6 @@ class PanelTest(unittest.TestCase):
             page.wait_for_function("document.getElementById('video-play').title==='Пауза'")
             self.assertIn('/api/stream?file=movie', page.locator('#video').get_attribute('src'))
             # Feed paired JPEG/track packets through the actual browser live-view code.
-            import base64
             page.evaluate("""jpeg => {
                 window.liveTestRevision=1;
                 const bytes=Uint8Array.from(atob(jpeg), c=>c.charCodeAt(0));

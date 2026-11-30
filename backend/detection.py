@@ -50,4 +50,4 @@ class DetectorSchedule(BaseModel):
     """Bounded periodic detection configuration for a live source."""
 
     request: DetectionRequest
-    interval: float = Field(default=1.0, ge=0.1, le=60)
+    interval: float = Field(default=0.2, ge=0.1, le=60)

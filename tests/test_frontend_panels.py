@@ -76,6 +76,11 @@ class PanelTest(unittest.TestCase):
                         const command=JSON.parse(options.body);
                         testStatus.motion={{enabled:command.enabled,active:false,boxes:[],intensity:0}};
                     }}
+                    if (path === '/api/rules/motion-yolo') {{
+                        const command=JSON.parse(options.body);
+                        window.lastRuleCommand=command;
+                        testStatus.event_rule={{enabled:command.enabled,running:false,queued:0,completed:0,last_confirmed:{{}}}};
+                    }}
                     if (path.startsWith('/api/track/multi/')) {{
                         testStatus.multi_tracking_enabled=path.endsWith('/true');
                     }}
@@ -549,7 +554,20 @@ class PanelTest(unittest.TestCase):
             page.wait_for_function("document.getElementById('video-play').title==='Воспроизведение'")
             self.assertFalse(page.locator('#detection-overlay').is_visible())
             self.assertFalse(page.evaluate('!!liveKey'))
-            page.evaluate("testStatus.detector_auto=false")
+            page.evaluate("testStatus.detector_auto=false;refresh()")
+            page.check('#quick-motion')
+            page.wait_for_function('testStatus.motion.enabled && !quickBusy')
+            page.check('#quick-auto')
+            page.wait_for_function('testStatus.event_rule.enabled && !quickBusy')
+            self.assertTrue(page.locator('#quick-yolo').is_disabled())
+            self.assertTrue(page.locator('#detect-interval').is_disabled())
+            self.assertEqual(page.evaluate('lastRuleCommand.schedule.interval'), .2)
+            self.assertEqual(page.evaluate('lastRuleCommand.quiet_seconds'), 5)
+            page.uncheck('#quick-auto')
+            page.wait_for_function('!testStatus.event_rule.enabled && !quickBusy')
+            self.assertFalse(page.locator('#detect-interval').is_disabled())
+            page.uncheck('#quick-motion')
+            page.wait_for_function('!testStatus.motion.enabled && !quickBusy')
             page.click('#video-next')
             page.wait_for_function("document.getElementById('video-seek').value==='1'")
             self.assertIn('frame=1', page.locator('#video').get_attribute('src'))

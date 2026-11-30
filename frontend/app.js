@@ -76,7 +76,7 @@ function initializePanels() {
 
 // Settings sections are independent; keep unsaved controls mounted.
 const settingsPanelKey = 'visionlab.settings-panels';
-const settingsPanels = ['source', 'model', 'detector', 'motion', 'tracking', 'storage'];
+const settingsPanels = ['source', 'model', 'detector', 'motion', 'tracking', 'dispatcher', 'storage'];
 
 function setSettingsPanels(panels, persist = true) {
   for (const key of settingsPanels) {
@@ -237,6 +237,7 @@ let journalEvents = [], clearingJournal = false;
 let archiveCursor = null, archiveLoading = false, evidenceRequest = 0;
 
 function eventSource(event) {
+  if (event.kind === 'dispatcher') return 'Dispatcher';
   if (event.kind === 'motion') return 'Motion';
   if (event.kind === 'detection') return 'YOLOE';
   if (event.kind === 'tracking') return 'Tracking';
@@ -569,10 +570,10 @@ async function refresh() {
     $('model-info').textContent=spec?`${spec.engine} · ${spec.grounding?'поиск экспериментальный':'описание / вопросы'} · контекст ${spec.context}`:'';
     actionButton('detector-power',s.detector_active,'Включить детектор','Выключить детектор','detector-on','detector-off');
     $('detector-state').textContent=s.detector_error|| (s.detector_ready?'Готов':s.detector_active?'Загрузка…':'Выключен');
-    $('detect-run').disabled=!s.source_ready||!s.detector_ready||s.detector_busy;
+    $('detect-run').disabled=!s.source_ready||!s.detector_ready||!!s.event_rule?.manual_pending||(s.detector_busy&&!s.event_rule?.rule_job);
     $('detect-clear').disabled=!s.detection&&!s.detector_busy&&!s.detector_auto;
-    $('detect-auto').disabled=!s.detector_auto&&(!(s.camera||s.video_file)||!s.detector_ready);
-    $('detect-auto').textContent=s.detector_auto?(media&&!media.playing?'Автодетекция · пауза (остановить)':'Остановить автодетекцию'):'Начать автодетекцию';
+    $('detect-auto').disabled=!!s.event_rule?.enabled||(!s.detector_auto&&(!(s.camera||s.video_file)||!s.detector_ready));
+    $('detect-auto').textContent=s.event_rule?.enabled?'Управляет Auto':s.detector_auto?(media&&!media.playing?'Автодетекция · пауза (остановить)':'Остановить автодетекцию'):'Начать автодетекцию';
     $('detect-auto').classList.toggle('active',!!s.detector_auto);
     const continuous=!!s.detector_auto&&(s.camera||media?.playing);
     $('detect-view').disabled=!s.detection&&!continuous;
@@ -829,15 +830,25 @@ function renderQuickControls(s) {
   const temporal = !!(s.camera || s.video_file), motion = s.motion;
   const states = {
     motion: [!!motion?.enabled && temporal, !temporal],
-    yolo: [temporal ? !!s.detector_auto : !!s.detection && showDetection, !s.source_ready || !s.detector_ready],
+    yolo: [temporal ? !!s.detector_auto : !!s.detection && showDetection, !s.source_ready || !s.detector_ready || !!s.event_rule?.enabled],
     track: [!!s.detector_auto && s.multi_tracking_enabled !== false, !temporal || !s.detector_auto],
     analyze: [!!s.auto, !s.auto && (!(s.camera||s.video_file?.playing)||!s.model||s.tracking)],
+    auto: [!!s.event_rule?.enabled, !s.event_rule?.enabled && (!temporal || !s.source_ready || !motion?.enabled || !s.detector_ready || !!s.detector_auto || !!s.detector_busy || !$('rule-motion-yolo').checked)],
   };
   for (const [name,[checked,disabled]] of Object.entries(states)) {
     const control=$('quick-'+name);
     control.checked=checked;control.disabled=quickBusy||disabled;
   }
   setSettingsIndicator('motion', motion?.enabled&&temporal?'ready':'off',motion?.enabled&&temporal?(motion.active?'Движение':'Активен'):'Выкл.');
+  const rule=s.event_rule||{};
+  $('rule-motion-yolo').disabled=!!rule.enabled;
+  $('rule-quiet').disabled=!!rule.enabled;
+  for(const id of ['detect-classes','detect-confidence','detect-interval']) $(id).disabled=!!rule.enabled;
+  const ruleText=rule.enabled?(rule.running?(rule.moving?'Детекция':'Детекция · задержка'):'Ожидание движения'):'Выкл.';
+  setSettingsIndicator('dispatcher',rule.enabled?'ready':'off',ruleText);
+  $('rule-status').textContent=rule.enabled?`Состояние: ${ruleText} · очередь: ${rule.queued||0} · завершено: ${rule.completed||0}`:'';
+  const confirmed=Object.entries(rule.last_confirmed||{}).map(([label,n])=>`${label}: ${n}`).join(' · ');
+  $('rule-counts').textContent=rule.enabled&&confirmed?`Последнее подтверждённое (не текущий кадр): ${confirmed}`:'';
   $('motion-result').textContent=motion?.enabled&&temporal?`Изменение: ${motion.intensity}% · областей: ${motion.boxes?.length||0}`:'';
 }
 function motionBody(enabled) {
@@ -853,12 +864,20 @@ async function quickAction(name,checked) {
       if(currentStatus.static_image) {if(checked)await $('detect-run').onclick();else await $('detect-clear').onclick();}
       else if(checked!==!!currentStatus.detector_auto)await $('detect-auto').onclick();
     }
+    if(name==='auto') {
+      if(checked){showDetection=true;showFocus=false;}
+      await api('rules/motion-yolo',checked?{enabled:true,quiet_seconds:Number($('rule-quiet').value),schedule:{request:{classes:$('detect-classes').value.split(',').map(s=>s.trim()).filter(Boolean),confidence:Number($('detect-confidence').value)},interval:Number($('detect-interval').value)}}:{enabled:false});
+    }
     if(name==='track')await api('track/multi/'+checked,{});
     if(name==='analyze'&&checked!==!!currentStatus.auto){if(checked)await save();await api('control/auto-'+(checked?'on':'off'),{});}
   }catch(e){$('error').textContent=e.message;}
   finally{quickBusy=false;await refreshAfterAction();}
 }
-for(const name of ['motion','yolo','track','analyze']) $('quick-'+name).onchange=e=>quickAction(name,e.target.checked);
+for(const name of ['motion','yolo','track','analyze','auto']) $('quick-'+name).onchange=e=>quickAction(name,e.target.checked);
+$('rule-motion-yolo').checked=readPreference('visionlab.rule-motion-yolo',true);
+$('rule-motion-yolo').onchange=()=>{storePreference('visionlab.rule-motion-yolo',$('rule-motion-yolo').checked);if(currentStatus)renderQuickControls(currentStatus);};
+$('rule-quiet').value=readPreference('visionlab.rule-quiet',$('rule-quiet').value);
+$('rule-quiet').onchange=()=>storePreference('visionlab.rule-quiet',$('rule-quiet').value);
 for(const id of ['motion-threshold','motion-area','motion-quiet']) {
   $(id).value=readPreference('visionlab.'+id,$(id).value);
   $(id).onchange=async()=>{storePreference('visionlab.'+id,$(id).value);if(currentStatus?.motion?.enabled){try{await api('motion',motionBody(true));await refreshAfterAction();}catch(e){$('error').textContent=e.message;}}};

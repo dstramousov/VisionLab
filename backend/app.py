@@ -37,6 +37,7 @@ from backend.motion import MotionCommand, MotionSensor, MotionSettings
 from backend import event_archive
 from backend.event_archive import EvidenceFrame, MotionEvidence
 from backend.dispatcher import CountStabilizer, EventDispatcher, EventType, VisualEvent
+from backend.event_rules import MotionRule, RuleCommand
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
@@ -182,6 +183,11 @@ class Lab:
         self.events: list[dict[str, Any]] = []
         self.dispatcher = EventDispatcher(self.append_event)
         self.count_stabilizer = CountStabilizer()
+        self.rule = MotionRule()
+        self.rule_job = False
+        self.manual_detection: tuple[DetectionRequest, int] | None = None
+        for kind in (EventType.MOTION_START, EventType.MOTION_END):
+            self.dispatcher.subscribe(kind, self.consume_rule_event)
         self.worker: threading.Thread | None = None
 
     def append_event(self, event: dict[str, Any]) -> None:
@@ -192,6 +198,120 @@ class Lab:
                       epoch: int | None = None) -> dict[str, Any]:
         """Deliver a structured event to the journal without starting inference."""
         return self.dispatcher.publish(VisualEvent(kind, self.orientation_epoch if epoch is None else epoch, event))
+
+    def rule_clock(self) -> float:
+        """Use playback time for files and monotonic time for the camera."""
+        return self.video_file.index / self.video_file.fps if self.video_file else time.monotonic()
+
+    def consume_rule_event(self, event: VisualEvent) -> None:
+        """Update the rule under the source lock without inference or I/O."""
+        self.rule.consume(event, self.rule_clock())
+
+    def rule_event(self, message: str) -> None:
+        """Publish a dispatcher transition and optionally persist its record."""
+        stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
+        event = self.publish_event(EventType.RULE_TRANSITION, {
+            'captured': stamp, 'kind': 'dispatcher', 'question': '',
+            'answer': message, 'seconds': 0})
+        if self.settings.save_observations:
+            try:
+                with closing(sqlite3.connect(DATA / 'observations.sqlite3', timeout=0.1)) as db, db:
+                    db.execute('INSERT INTO events (captured,kind,question,answer,seconds,settings,frame) VALUES (?,?,?,?,?,?,?)',
+                               (stamp, 'dispatcher', '', json.dumps(event, ensure_ascii=False), 0,
+                                self.settings.model_dump_json(), None))
+            except sqlite3.Error:
+                LOG.exception('Cannot save dispatcher event')
+
+    def stop_rule_sampling(self) -> None:
+        """Release rule-owned sampling, keeping confirmed counts as historical data."""
+        if not self.rule.running:
+            return
+        self.rule.running = False
+        self.detector_auto = None
+        if not self.detector_busy or self.rule_job:
+            self.detection_revision += 1
+        self.detection = self.detection_frame = None
+        self.multi_tracker.reset()
+        self.detector_samples.clear()
+        self.live_revision += 1
+        for state in self.count_stabilizer.states.values():
+            state.candidate, state.samples = None, 0
+
+    def disarm_rule(self, reason: str = 'Выключен') -> None:
+        """Cancel rule work on explicit stop or source discontinuity."""
+        if self.rule.schedule is None:
+            return
+        self.stop_rule_sampling()
+        self.rule.disarm()
+        self.manual_detection = None
+        self.rule_event(reason)
+
+    def rule_status(self) -> dict[str, Any]:
+        """Expose bounded queue and last confirmed (not current) counts."""
+        rule = self.rule
+        return {'enabled': rule.schedule is not None, 'running': rule.running,
+                'moving': rule.moving, 'quiet_seconds': rule.quiet_seconds,
+                'queued': int(self.manual_detection is not None) + int(rule.running and not self.detector_busy and
+                    self.frame_sequence != rule.last_sequence and time.monotonic() >= self.detector_next),
+                'manual_pending': self.manual_detection is not None, 'rule_job': self.rule_job,
+                'submitted': rule.submitted, 'completed': rule.completed,
+                'last_confirmed': {label: state.confirmed for label, state in self.count_stabilizer.states.items()
+                                   if state.confirmed is not None}}
+
+    def tick_rule(self) -> None:
+        """Reconcile rule intent with the shared periodic detector slot."""
+        rule = self.rule
+        if rule.schedule is None:
+            return
+        if rule.epoch != self.orientation_epoch or not self.motion.enabled or not self.frame or self.static_image:
+            self.disarm_rule('Остановлен: источник или Motion изменился')
+            return
+        if self.video_file is not None and not self.video_file.playing:
+            if rule.running or rule.moving or self.video_file.index >= self.video_file.count - 1:
+                self.disarm_rule("Остановлен: воспроизведение завершено")
+            return
+        if not self.detector_process or self.detector_process.poll() is not None:
+            self.disarm_rule('Остановлен: YOLOE недоступен')
+            return
+        wanted = rule.wanted(self.rule_clock())
+        if wanted and not rule.running:
+            if self.detector_busy:
+                return
+            self.detector_auto = rule.schedule
+            self.detector_next = 0.0
+            rule.running = True
+            self.rule_event('Motion → YOLOE: детекция начата')
+        elif not wanted and rule.running:
+            self.stop_rule_sampling()
+            self.rule_event('Motion → YOLOE: ожидание движения')
+
+    def schedule_detector(self) -> None:
+        """Serve one manual request before coalesced automatic work."""
+        self.tick_rule()
+        if self.detector_busy:
+            return
+        if self.manual_detection is not None:
+            value, epoch = self.manual_detection
+            self.manual_detection = None
+            if epoch == self.orientation_epoch:
+                try:
+                    self.submit_detection(value)
+                except RuntimeError as exc:
+                    self.detector_error = str(exc)
+                return
+        if (self.video_file is not None and not self.video_file.playing) or not self.detector_auto or not self.frame or self.static_image:
+            return
+        if time.monotonic() < self.detector_next:
+            return
+        if self.rule.running and self.frame_sequence == self.rule.last_sequence:
+            return
+        try:
+            self.submit_detection(self.detector_auto.request, automatic=True)
+        except RuntimeError as exc:
+            self.detector_error = str(exc)
+            self.disarm_rule('Остановлен: ошибка YOLOE')
+            self.count_stabilizer.reset()
+            self.detector_auto = None
 
     def setup(self) -> None:
         DATA.mkdir(mode=0o700, exist_ok=True)
@@ -341,6 +461,8 @@ class Lab:
             if self.busy:
                 raise RuntimeError("Дождитесь завершения запроса")
             self.close_video()
+            self.disarm_rule("Остановлен: источник изменился")
+            self.manual_detection = None
             self.static_image = False
             self.detector_auto = None
             self.frame = None
@@ -359,6 +481,8 @@ class Lab:
 
     def reset_source_history(self) -> None:
         """Invalidate spatial and temporal results after a source discontinuity."""
+        self.disarm_rule("Остановлен: источник изменился")
+        self.manual_detection = None
         self.orientation_epoch += 1
         self.reset_motion()
         self.clear_detection()
@@ -416,6 +540,8 @@ class Lab:
             if playback is None:
                 raise RuntimeError('Сначала загрузите видео')
             if action == 'pause':
+                self.disarm_rule("Остановлен: пауза видео")
+                self.manual_detection = None
                 self.reset_motion()
                 playback.playing = False
                 self.fps = 0
@@ -597,6 +723,8 @@ class Lab:
                     if self.video_file is playback:
                         self.close_video()
                 else:
+                    self.disarm_rule("Остановлен: камера недоступна")
+                    self.manual_detection = None
                     self.frame = None
                     self.motion.enabled = False
                     self.reset_motion()
@@ -614,6 +742,8 @@ class Lab:
             self.auto = False
             self.detector_auto = None
             self.static_image = False
+            self.disarm_rule("Остановлен: камера выключена")
+            self.manual_detection = None
             self.camera_stop.set()
             self.orientation_epoch += 1
             self.motion.enabled = False
@@ -702,6 +832,8 @@ class Lab:
     def detector_off(self) -> None:
         """Stop only the detector and invalidate outstanding results."""
         with self.lock:
+            self.disarm_rule("Остановлен: YOLOE выключен")
+            self.manual_detection = None
             self.detector_auto = None
             self.clear_detection()
             process = self.detector_process
@@ -960,6 +1092,10 @@ class Lab:
                 raise RuntimeError('Включите YOLOE, загрузите кадр и дождитесь готовности')
             self.detection_revision += 1
             self.detector_busy = True
+            self.rule_job = automatic and self.rule.running
+            if self.rule_job:
+                self.rule.submitted += 1
+                self.rule.last_sequence = self.frame_sequence
             self.detector_error = ''
             frame, stamp = self.frame, self.frame_time
             revision = self.detection_revision
@@ -1007,6 +1143,8 @@ class Lab:
                 self.detection = {**event, 'counts': totals, 'revision': revision}
                 self.detection_frame = frame
                 self.detector_duration = elapsed
+                if self.rule_job and self.rule.running:
+                    self.rule.completed += 1
                 if automatic:
                     if sequence is None or self.detector_auto is None:
                         return
@@ -1036,6 +1174,7 @@ class Lab:
             with self.lock:
                 if revision == self.detection_revision:
                     self.detector_error = str(exc)
+                    self.disarm_rule("Остановлен: ошибка YOLOE")
                     self.count_stabilizer.reset()
                     self.detector_auto = None
                     self.multi_tracker.reset()
@@ -1043,6 +1182,7 @@ class Lab:
         finally:
             with self.lock:
                 self.detector_busy = False
+                self.rule_job = False
                 if self.detector_auto:
                     self.detector_next = time.monotonic() + self.detector_auto.interval
 
@@ -1197,16 +1337,9 @@ class Lab:
         next_at = 0.0
         while not self.shutdown.wait(0.05):
             with self.lock:
+                self.schedule_detector()
                 if self.video_file is not None and not self.video_file.playing:
                     continue
-                if (self.detector_auto and not self.detector_busy and self.frame
-                        and not self.static_image and time.monotonic() >= self.detector_next):
-                    try:
-                        self.submit_detection(self.detector_auto.request, automatic=True)
-                    except RuntimeError as exc:
-                        self.detector_error = str(exc)
-                        self.count_stabilizer.reset()
-                        self.detector_auto = None
                 if (self.tracking and self.focus and not self.busy and not self.auto
                         and self.focus['state'] in ('lost', 'missing', 'limit', 'invalid', 'error')
                         and time.monotonic() >= self.retry_at and self.frame):
@@ -1259,7 +1392,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.29', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.30', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -1287,7 +1420,7 @@ def status() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError, IndexError):
         gpu = '—'
     with lab.lock:
-        return {'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
+        return {'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
 
 
 @app.post('/api/settings')
@@ -1321,6 +1454,8 @@ def settings(value: Settings) -> dict[str, bool]:
             lab.motion_evidence.peak = lab.motion_evidence.start
             lab.finish_motion_evidence('interrupted')
         if not lab.static_image and lab.video_file is None and (old.mirror, old.vertical_flip) != (value.mirror, value.vertical_flip):
+            lab.disarm_rule("Остановлен: ориентация камеры изменена")
+            lab.manual_detection = None
             lab.orientation_epoch += 1
             lab.reset_motion()
             lab.clear_detection()
@@ -1381,7 +1516,13 @@ def control(action: str) -> dict[str, bool]:
 def detect(value: DetectionRequest) -> dict[str, bool]:
     """Run YOLOE on the current frame without a language-model request."""
     try:
-        lab.submit_detection(value)
+        with lab.lock:
+            if lab.manual_detection is not None:
+                raise RuntimeError('Ручная детекция уже в очереди')
+            if lab.detector_busy and lab.rule_job and lab.rule.schedule is not None:
+                lab.manual_detection = (value, lab.orientation_epoch)
+            else:
+                lab.submit_detection(value)
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {'ok': True}
@@ -1393,6 +1534,8 @@ def detector_auto(value: DetectorSchedule) -> dict[str, bool]:
     with lab.lock:
         if lab.static_image or not lab.frame or not lab.detector_ready():
             raise HTTPException(409, 'Для автодетекции нужны видеопоток и готовый YOLOE')
+        lab.disarm_rule("Остановлен: ручная автодетекция")
+        lab.manual_detection = None
         lab.clear_detection()
         lab.detector_auto = value
         lab.detector_next = 0.0
@@ -1403,6 +1546,8 @@ def detector_auto(value: DetectorSchedule) -> dict[str, bool]:
 def stop_detector_auto() -> dict[str, bool]:
     """Stop scheduling and invalidate live tracking and outstanding results."""
     with lab.lock:
+        lab.disarm_rule("Остановлен пользователем")
+        lab.manual_detection = None
         lab.detector_auto = None
         lab.clear_detection()
     return {'ok': True}
@@ -1412,6 +1557,8 @@ def stop_detector_auto() -> dict[str, bool]:
 def clear_detection() -> dict[str, bool]:
     """Discard the frozen detector result and return to the source."""
     with lab.lock:
+        lab.disarm_rule("Остановлен пользователем")
+        lab.manual_detection = None
         lab.detector_auto = None
         lab.clear_detection()
     return {'ok': True}
@@ -1423,10 +1570,31 @@ def motion_control(value: MotionCommand) -> dict[str, bool]:
     with lab.lock:
         if value.enabled and (lab.static_image or not lab.frame):
             raise HTTPException(409, 'Для Motion нужен видеофайл или камера')
+        if not value.enabled or lab.rule.schedule is not None:
+            lab.disarm_rule("Остановлен: настройки Motion изменены")
         lab.motion.settings = MotionSettings(**value.model_dump(exclude={'enabled'}))
         lab.motion.enabled = value.enabled
         lab.reset_motion(lab.orientation_epoch)
         lab.live_revision += 1
+    return {'ok': True}
+
+
+@app.post('/api/rules/motion-yolo')
+def motion_rule(value: RuleCommand) -> dict[str, bool]:
+    """Arm the first event rule; never load engines or enable Motion implicitly."""
+    with lab.lock:
+        if not value.enabled:
+            lab.disarm_rule()
+            return {'ok': True}
+        if value.schedule is None or not lab.frame or lab.static_image or not lab.motion.enabled or not lab.detector_ready():
+            raise HTTPException(409, 'Включите Motion и YOLOE, укажите классы и откройте видео или камеру')
+        if lab.rule.schedule is not None:
+            raise HTTPException(409, 'Сначала выключите Auto')
+        if lab.detector_auto or lab.detector_busy:
+            raise HTTPException(409, 'Остановите ручную автодетекцию и дождитесь запроса')
+        lab.clear_detection()
+        lab.rule.arm(value.schedule, lab.orientation_epoch, value.quiet_seconds, lab.motion.active)
+        lab.rule_event('Motion → YOLOE: правило включено')
     return {'ok': True}
 
 
@@ -1643,6 +1811,8 @@ async def upload_image(request: Request) -> dict[str, bool]:
         if lab.busy or (lab.camera_thread and lab.camera_thread.is_alive()):
             raise HTTPException(409, 'Остановите камеру и дождитесь завершения запроса')
         lab.close_video()
+        lab.disarm_rule("Остановлен: источник изменился")
+        lab.manual_detection = None
         lab.orientation_epoch += 1
         lab.motion.enabled = False
         lab.reset_motion()
@@ -1670,6 +1840,8 @@ def clear_image() -> dict[str, bool]:
             lab.static_image = False
             lab.photo_size = None
             lab.frame = None
+            lab.disarm_rule("Остановлен: фото очищено")
+            lab.manual_detection = None
             lab.orientation_epoch += 1
             lab.reset_motion()
             lab.detector_auto = None

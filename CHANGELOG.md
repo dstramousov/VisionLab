@@ -172,3 +172,9 @@
 - Default to non-thinking Qwen scene requests; expose an optional model-specific Thinking switch. Router and grounding remain non-thinking.
 - Use 512/128/256 token defaults for Qwen/SmolVLM 500M/2.2B; migrate matching legacy defaults without replacing customized profiles.
 - Bypass the router for common direct scene descriptions in Russian and English. No new engines or event rules.
+
+## 0.0.30
+
+- Add opt-in Motion → YOLOE event scheduling with bounded coalescing, manual priority and source-clock grace period.
+- Preserve confirmed counts during idle windows; disarm on source discontinuities and explicit stops. Keep models loaded and manual controls available.
+- Add dispatcher controls and status; default new detector intervals to 0.2 seconds. Update README and three-step roadmap.

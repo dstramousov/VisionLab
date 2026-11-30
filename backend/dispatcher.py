@@ -15,6 +15,7 @@ class EventType(StrEnum):
     OBJECT_COUNT_CHANGED = 'OBJECT_COUNT_CHANGED'
     TRACKING_UPDATE = 'TRACKING_UPDATE'
     ANALYSIS_COMPLETED = 'ANALYSIS_COMPLETED'
+    RULE_TRANSITION = 'RULE_TRANSITION'
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,7 @@ class EventDispatcher:
     """Publish typed events to registered consumers under the caller's lock.
 
     Consumers must be short and must not execute inference or publish recursively.
-    Model job scheduling is deliberately a separate future layer.
+    Model job scheduling is deliberately handled by a separate layer.
     """
 
     def __init__(self, sink: Callable[[dict[str, Any]], None]) -> None:

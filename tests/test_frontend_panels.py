@@ -72,6 +72,13 @@ class PanelTest(unittest.TestCase):
                             return new Response(null, {{status:204}});
                         return new Response(Uint8Array.from(atob(cameraPayload), c => c.charCodeAt(0)), {{headers:{{'X-Frame-Sequence':String(cameraSequence),'Content-Type':'image/jpeg'}}}});
                     }}
+                    if (path === '/api/motion') {{
+                        const command=JSON.parse(options.body);
+                        testStatus.motion={{enabled:command.enabled,active:false,boxes:[],intensity:0}};
+                    }}
+                    if (path.startsWith('/api/track/multi/')) {{
+                        testStatus.multi_tracking_enabled=path.endsWith('/true');
+                    }}
                     if (path === '/api/dialog/clear') {{
                         for (let i = testEvents.length - 1; i >= 0; i--) {{
                             if (testEvents[i].kind === 'question') testEvents.splice(i, 1);
@@ -329,6 +336,8 @@ class PanelTest(unittest.TestCase):
             self.assertTrue(page.locator('#detection-image').is_visible())
             self.assertFalse(page.locator('#cam').is_visible())
             self.assertFalse(page.locator('.bottom').is_visible())
+            self.assertTrue(page.locator('#quick-motion').is_disabled())
+            self.assertEqual(page.locator('#workspace > *').count(), 3)
             self.assertTrue(page.locator('#photo-pick').is_visible())
             self.assertIn('person: 2', page.locator('#detect-result').inner_text())
             rects=page.locator('#detection-overlay rect')
@@ -377,7 +386,10 @@ class PanelTest(unittest.TestCase):
             self.assertTrue(page.locator('#detect-clear').is_disabled())
             page.evaluate("async () => {testStatus.static_image=false; testStatus.camera=true;testStatus.camera_active=true; await refresh();}")
             self.assertTrue(page.locator('#cam').is_visible())
-            self.assertTrue(page.locator('.bottom').is_visible())
+            self.assertFalse(page.locator('.bottom').is_visible())
+            page.click('#settings-engineering-toggle')
+            self.assertTrue(page.locator('#settings-engineering .bottom').is_visible())
+            page.click('#settings-engineering-toggle')
             self.assertFalse(page.locator('#photo-pick').is_visible())
             page.click('#mode-photo')
             page.wait_for_function("document.getElementById('mode-photo').getAttribute('aria-pressed')==='true'")
@@ -394,7 +406,10 @@ class PanelTest(unittest.TestCase):
                 self.assertEqual(page.locator(f'#{control}').count(), 1)
                 self.assertEqual(page.locator(f'#settings-source #{control}').count(), 1)
                 self.assertEqual(page.locator(f'#workspace #{control}').count(), 0)
+            self.assertFalse(page.locator('#emergency-clear').is_visible())
+            page.click('#settings-engineering-toggle')
             self.assertTrue(page.locator('#emergency-clear').is_visible())
+            page.click('#settings-engineering-toggle')
             self.assertEqual(page.locator('#source-indicator').inner_text(), 'Выкл.')
             page.evaluate("payload => {window.cameraPayload=payload;window.cameraSequence=1;}", base64.b64encode(jpg).decode())
             page.click('#cam')
@@ -455,6 +470,7 @@ class PanelTest(unittest.TestCase):
                     const revision=window.liveTestRevision;
                     if(Number(path.split('=').at(-1))===revision)return new Response(null,{status:204});
                     const metadata={revision,epoch:testStatus.source_epoch,source:'movie',video_frame:revision,
+                        motion:testStatus.motion?.enabled?{enabled:true,active:true,boxes:[[.2,.2,.3,.4]],intensity:3}:null,
                         counts:{person:1},detections:[{track_id:42,label:'person',confidence:.9,tracked:true,
                         box:[.1+revision*.03,.1,.4+revision*.03,.8]}]};
                     const header=new TextEncoder().encode(JSON.stringify(metadata));
@@ -470,6 +486,19 @@ class PanelTest(unittest.TestCase):
             self.assertTrue(page.locator('#detection-image').is_visible())
             self.assertFalse(page.locator('#video').is_visible())
             self.assertIn('ТРЕКИНГ', page.locator('#live').inner_text())
+            page.check('#quick-motion')
+            page.wait_for_function('testStatus.motion.enabled && !quickBusy')
+            page.evaluate('window.liveTestRevision=10')
+            page.locator('#motion-overlay rect').first.wait_for()
+            page.uncheck('#quick-track')
+            page.wait_for_function('!testStatus.multi_tracking_enabled && !quickBusy')
+            page.check('#quick-track')
+            page.wait_for_function('testStatus.multi_tracking_enabled && !quickBusy')
+            page.uncheck('#quick-motion')
+            page.wait_for_function('!testStatus.motion.enabled && !quickBusy')
+            page.evaluate('window.liveTestRevision=1')
+            page.wait_for_function('visibleDetection?.revision===1')
+            self.assertFalse(page.locator('#motion-overlay').is_visible())
             rect=page.locator('#detection-overlay rect')
             self.assertEqual(rect.get_attribute('data-key'),'42')
             first_x=float(rect.get_attribute('x'))

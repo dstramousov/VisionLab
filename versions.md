@@ -141,3 +141,9 @@ Initial control and observation panel.
 
 - Replace the raw camera preview with bounded latest-JPEG requests, source epoch checks and automatic retries; report missing fresh frames.
 - Keep the MJPEG endpoint for diagnostics and preserve file playback and detector overlays.
+
+## v0.0.23 -> v0.0.24
+
+- Move operational switches to the workspace header and diagnostics to the sidebar.
+- Add independent OpenCV motion sensing and motion transition events for temporal sources.
+- Preserve clean source frames and render motion regions in a separate overlay.

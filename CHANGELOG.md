@@ -136,3 +136,8 @@
 
 - Replace the raw camera preview with bounded latest-JPEG requests, source epoch checks and automatic retries; report missing fresh frames.
 - Keep the MJPEG endpoint for diagnostics and preserve file playback and detector overlays.
+
+## 0.0.24
+- Shared Motion, YOLOE, Track and Analyze controls; relocate existing diagnostic controls.
+- CPU motion sensing with noise filtering, local regions and start/end events.
+- Preserve photos, models and existing playback controls.

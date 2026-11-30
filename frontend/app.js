@@ -31,6 +31,14 @@ let expandedPanel = 'chat';
 let unreadObservations = 0;
 let previousObservations = null;
 let expandedChatScroll = null;
+let eventsFollow = true, eventsScrollTop = 0;
+const eventsAtEnd = pane => pane.scrollHeight - pane.scrollTop - pane.clientHeight < 4;
+$('events').addEventListener('scroll', () => {
+  if (expandedPanel !== 'events' || $('events').hidden) return;
+  eventsScrollTop = $('events').scrollTop;
+  eventsFollow = eventsAtEnd($('events'));
+  if (eventsFollow && !document.hidden) { unreadObservations = 0; updateUnreadBadge(); }
+});
 
 function updateUnreadBadge() {
   const badge = $('observations-unread');
@@ -56,8 +64,8 @@ function selectPanel(panel, persist = true) {
   $('chat-toggle').setAttribute('aria-expanded', String(panel === 'chat'));
   $('events').hidden = panel !== 'events';
   if (panel === 'events') {
-    if (!document.hidden) unreadObservations = 0;
-    $('events').scrollTop = $('events').scrollHeight;
+    if (eventsFollow && !document.hidden) unreadObservations = 0;
+    $('events').scrollTop = eventsFollow ? $('events').scrollHeight : eventsScrollTop;
     if (changed) chat.scrollTop = chat.scrollHeight;
   } else if (changed && expandedChatScroll) {
     chat.scrollTop = expandedChatScroll.follow ? chat.scrollHeight : expandedChatScroll.top;
@@ -184,7 +192,7 @@ function countObservations(events) {
     current.set(key, (current.get(key) || 0) + 1);
   }
   if (current.size === 0) unreadObservations = 0;
-  if (previousObservations !== null && (expandedPanel !== 'events' || document.hidden)) {
+  if (previousObservations !== null && (expandedPanel !== 'events' || document.hidden || !eventsFollow || !eventsAtEnd($('events')))) {
     for (const [key, count] of current) {
       unreadObservations += Math.max(0, count - (previousObservations.get(key) || 0));
     }
@@ -293,13 +301,14 @@ $('events-clear').onclick = async () => {
     await api('events/clear', {});
     dialogueRevision++;
     unreadObservations = 0;
+    eventsFollow = true; eventsScrollTop = 0;
     renderEvents(JSON.parse(previousEvents || '[]').filter(e => e.kind === 'question' || e.pending), true);
     updateUnreadBadge();
   } catch (e) { $('error').textContent = e.message; }
   finally { clearingJournal = false; updateJournalTools(); await refresh(); }
 };
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && expandedPanel === 'events') {
+  if (!document.hidden && expandedPanel === 'events' && eventsFollow) {
     $('events').scrollTop = $('events').scrollHeight;
     unreadObservations = 0; updateUnreadBadge();
   }
@@ -384,6 +393,13 @@ function renderEvents(events, force = false) {
     const opened = new Set([...pane.querySelectorAll('details[open]')].map(d => d.dataset.key));
     const follow = pane.scrollHeight - pane.scrollTop - pane.clientHeight < (id === 'chat' ? 4 : 40);
     const oldScroll = pane.scrollTop;
+    // Preserve a visible entry even when the bounded journal evicts older rows.
+    const eventFollow = id === 'events' && eventsFollow && (pane.hidden || !pane.children.length || eventsAtEnd(pane));
+    const anchor = id === 'events' && !eventFollow && !pane.hidden
+      ? [...pane.children].find(el => el.getBoundingClientRect().bottom > pane.getBoundingClientRect().top) : null;
+    const anchorKey = anchor?.dataset.eventKey;
+    const anchorOffset = anchor ? anchor.getBoundingClientRect().top - pane.getBoundingClientRect().top : 0;
+    const occurrences = new Map();
     const entries = items.map((e, index) => {
       const card = document.createElement('article');
       card.className = 'entry';
@@ -397,12 +413,25 @@ function renderEvents(events, force = false) {
         appendReasoning(answer, e, reasoningKey, opened);
         card.append(question, answer);
       } else {
-        return eventCard(e, reasoningKey, opened);
+        const entry = eventCard(e, reasoningKey, opened);
+        const identity = JSON.stringify(e);
+        const occurrence = (occurrences.get(identity) || 0) + 1;
+        occurrences.set(identity, occurrence);
+        entry.dataset.eventKey = identity + ':' + occurrence;
+        return entry;
       }
       return card;
     });
     pane.replaceChildren(...entries);
-    pane.scrollTop = id === 'events' || follow ? pane.scrollHeight : oldScroll;
+    if (id === 'events') {
+      if (!pane.hidden) {
+        eventsFollow = eventFollow || entries.length === 0;
+        const restored = anchorKey && entries.find(el => el.dataset.eventKey === anchorKey);
+        pane.scrollTop = eventsFollow ? pane.scrollHeight : oldScroll;
+        if (restored) pane.scrollTop += restored.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchorOffset;
+        eventsScrollTop = pane.scrollTop;
+      }
+    } else pane.scrollTop = follow ? pane.scrollHeight : oldScroll;
   }
 }
 let focusKey = '', showFocus = false, viewRevision = 0;
@@ -411,8 +440,9 @@ function renderFocus(s) {
   const key = f ? `${f.captured}:${f.state}:${JSON.stringify(f.box)}:${f.refinement}` : '';
   if (key !== focusKey) {
     focusKey = key;
-    if (f && f.state === 'found') {showFocus = true; showDetection = false;}
-    if (s.tracking) {showFocus = false; if(f?.state==='initializing')showDetection=false;}
+    if (f && f.state === 'found' && !(f.directed && (s.camera || s.video_file?.playing))) {showFocus = true; if(!f.directed)showDetection = false;}
+    if (f?.directed && (s.camera || s.video_file?.playing)) showFocus = false;
+    if (s.tracking) {showFocus = false;}
     if (!f) showFocus = false;
     if (f && (!s.tracking || showFocus)) $('focus-image').src = '/api/focus/frame?t=' + Date.now();
     else $('focus-image').removeAttribute('src');
@@ -421,9 +451,15 @@ function renderFocus(s) {
     viewRevision = s.view_revision;
     showFocus = s.requested_view === 'search' && !!f;
     if(showFocus) $('focus-image').src='/api/focus/frame?t='+Date.now();
+    if(s.requested_view === 'live' && ['ALL','EXCLUDE'].includes(s.tracking_diagnostics?.attention_mode))showDetection=true;
   }
   const states = {searching:'поиск…',found:'рамка получена (проверьте)',missing:'не найден',invalid:'некорректный ответ',error:'ошибка',limit:'лимит генерации',initializing:'инициализация трекера',tracking:'отслеживается',lost:f?.directed?'потерян — новый поиск по команде':'потерян — повторный поиск',ambiguous:'уточните объект'};
   $('focus-status').textContent = f ? `${f.target} · ${states[f.state]} · ${f.live_box ? ' · px: '+f.live_box.join(', ') : ''}${s.tracking ? ' · потери: '+s.losses+' · повторы: '+s.retries : ''}` : 'Фокус не задан';
+  const badge = $('focus-indicator');
+  const mode=s.tracking_diagnostics?.attention_mode || 'ALL';
+  badge.hidden = !f?.directed && mode !== 'NONE';
+  badge.textContent = mode === 'NONE' ? 'Focus: NONE' : f?.directed ? `Focus: ${mode === 'EXCLUDE' ? 'кроме ' : ''}${f.target} · ${states[f.state] || f.state}` : '';
+  badge.title = badge.textContent;
   $('focus-view').disabled = !f;
   $('focus-clear').disabled = !f;
   $('trajectory').checked=s.attention.trajectory;
@@ -909,7 +945,7 @@ $('motion-boxes').onchange=()=>{storePreference('visionlab.motion-boxes',$('moti
 function layoutMotion() {
   const img=$('detection-image'),svg=$('motion-overlay'),view=$('viewport');
   const boxes=visibleDetection?.live&&visibleDetection?.motion?.enabled?visibleDetection.motion.boxes:[];
-  if(!boxes?.length||img.hidden||!img.naturalWidth||!$('motion-boxes').checked){svg.setAttribute('hidden','');svg.replaceChildren();return;}
+  if((focusPriority(currentStatus)&&currentStatus?.tracking_diagnostics?.attention_mode!=='NONE')||visibleDetection?.focus_active||!boxes?.length||img.hidden||!img.naturalWidth||!$('motion-boxes').checked){svg.setAttribute('hidden','');svg.replaceChildren();return;}
   const scale=Math.min(view.clientWidth/img.naturalWidth,view.clientHeight/img.naturalHeight);
   const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
   Object.assign(svg.style,{left:(view.clientWidth-w)/2+'px',top:(view.clientHeight-h)/2+'px',width:w+'px',height:h+'px'});
@@ -944,7 +980,7 @@ function showTooltip(item,index,event,rect) {
 }
 function layoutOverlay() {
   const img=$('detection-image'), svg=$('detection-overlay'), view=$('viewport');
-  if(!visibleDetection||img.hidden||!img.complete||!img.naturalWidth||!$('show-boxes').checked||!showDetection){svg.setAttribute('hidden','');hideTooltip();return;}
+  if((currentStatus?.tracking_diagnostics?.attention_mode==='EXCLUDE'&&visibleDetection?.attention_mode!=='EXCLUDE')||focusPriority(currentStatus)||visibleDetection?.focus_active||!visibleDetection||img.hidden||!img.complete||!img.naturalWidth||!$('show-boxes').checked||!showDetection){svg.setAttribute('hidden','');hideTooltip();return;}
   const scale=Math.min(view.clientWidth/img.naturalWidth,view.clientHeight/img.naturalHeight);
   const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
   Object.assign(svg.style,{left:(view.clientWidth-w)/2+'px',top:(view.clientHeight-h)/2+'px',width:w+'px',height:h+'px'});
@@ -979,8 +1015,31 @@ function layoutOverlay() {
   }
   svg.removeAttribute('hidden');
 }
+function focusPriority(s) {
+  if(s?.tracking_diagnostics?.attention_mode === 'EXCLUDE')return false;
+  if(s?.tracking_diagnostics?.attention_mode === 'NONE')return true;
+  return !!(s?.tracking || (s?.focus?.directed && ['found','lost','initializing','tracking'].includes(s.focus.state)));
+}
 function realtimeWanted(s) {
-  return !!((s?.motion?.enabled || (s?.detector_auto && showDetection)) && s.source_ready && (s.camera||s.video_file?.playing) && !showFocus && !s.tracking);
+  return !!((s?.tracking || s?.motion?.enabled || (s?.detector_auto && showDetection)) && s.source_ready && (s.camera||s.video_file?.playing) && !showFocus);
+}
+function layoutFocus() {
+  const img=$('detection-image'), svg=$('focus-overlay'), view=$('viewport');
+  const focus=visibleDetection?.live && visibleDetection.focus;
+  svg.replaceChildren(); svg.setAttribute('hidden','');
+  if (!focus || ['NONE','EXCLUDE'].includes(currentStatus?.tracking_diagnostics?.attention_mode) || !focusPriority(currentStatus) || img.hidden || !img.naturalWidth) return;
+  const scale=Math.min(view.clientWidth/img.naturalWidth,view.clientHeight/img.naturalHeight);
+  const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
+  Object.assign(svg.style,{left:(view.clientWidth-w)/2+'px',top:(view.clientHeight-h)/2+'px',width:w+'px',height:h+'px'});
+  svg.setAttribute('viewBox',`0 0 ${w} ${h}`);
+  const [x1,y1,x2,y2]=focus.box;
+  if (focus.trajectory?.length > 1) {
+    const line=document.createElementNS(svgNS,'polyline');
+    line.setAttribute('points',focus.trajectory.map(([x,y])=>`${x*w},${y*h}`).join(' ')); svg.append(line);
+  }
+  const rect=document.createElementNS(svgNS,'rect');
+  for(const [key,value] of Object.entries({x:x1*w,y:y1*h,width:(x2-x1)*w,height:(y2-y1)*h}))rect.setAttribute(key,value);
+  svg.append(rect); svg.removeAttribute('hidden');
 }
 function stopLiveView() {
   if(!liveKey)return;
@@ -988,7 +1047,7 @@ function stopLiveView() {
   if(liveURL)URL.revokeObjectURL(liveURL);liveURL=null;
   const img=$('detection-image');img.hidden=true;img.removeAttribute('src');
   visibleDetection=null;selectedDetection=null;hoverBox=null;detectionKey='';
-  $('detection-overlay').replaceChildren();$('detection-overlay').setAttribute('hidden','');$('motion-overlay').setAttribute('hidden','');hideTooltip();
+  $('detection-overlay').replaceChildren();$('detection-overlay').setAttribute('hidden','');$('motion-overlay').setAttribute('hidden','');$('focus-overlay').setAttribute('hidden','');hideTooltip();
 }
 async function liveFrames(key,controller,source,epoch) {
   let after=-1;
@@ -1012,7 +1071,7 @@ async function liveFrames(key,controller,source,epoch) {
       if(liveURL)URL.revokeObjectURL(liveURL);liveURL=url;
       liveReady=true;visibleDetection={...packet,live:true};
       $('video').hidden=true;$('video').removeAttribute('src');$('focus-image').hidden=true;
-      $('placeholder').hidden=true;setLiveLabel(packet);layoutOverlay();layoutMotion();
+      $('placeholder').hidden=true;setLiveLabel(packet);layoutOverlay();layoutMotion();layoutFocus();
       $('detect-result').textContent=Object.entries(packet.counts).map(([label,n])=>`${label}: ${n}`).join(' · ')+(packet.video_frame==null?'':` | кадр ${packet.video_frame+1}`);
       await new Promise(resolve=>setTimeout(resolve,8));
     }
@@ -1023,12 +1082,14 @@ function renderLiveView(s) {
   if(liveKey!==key){
     stopLiveView();detectionKey='';visibleDetection=null;selectedDetection=null;hoverBox=null;
     $('detection-image').hidden=true;$('detection-image').removeAttribute('src');
-    $('detection-overlay').replaceChildren();$('detection-overlay').setAttribute('hidden','');$('motion-overlay').setAttribute('hidden','');hideTooltip();
+    $('detection-overlay').replaceChildren();$('detection-overlay').setAttribute('hidden','');$('motion-overlay').setAttribute('hidden','');$('focus-overlay').setAttribute('hidden','');hideTooltip();
     liveKey=key;liveController=new AbortController();liveFrames(key,liveController,source,epoch);
   }
-  if(liveReady){$('detection-image').hidden=false;$('video').hidden=true;$('focus-image').hidden=true;setLiveLabel(visibleDetection);}
+  if(liveReady){$('detection-image').hidden=false;$('video').hidden=true;$('focus-image').hidden=true;setLiveLabel(visibleDetection);layoutOverlay();layoutMotion();layoutFocus();}
 }
 function setLiveLabel(packet) {
+  if(currentStatus?.tracking_diagnostics?.attention_mode==='EXCLUDE'){ $('live').textContent='LIVE · EXCLUDE';return;}
+  if(focusPriority(currentStatus)){ $('live').textContent=currentStatus.tracking?'LIVE · FOCUS':'LIVE';return;}
   $('live').textContent=packet?.tracking_enabled!==false && currentStatus?.detector_auto ? 'LIVE · ТРЕКИНГ' : 'LIVE';
 }
 function renderDetection(s) {
@@ -1036,7 +1097,7 @@ function renderDetection(s) {
   stopLiveView();
   const detection=s.detection,img=$('detection-image');
   // Directed focus uses the original focus/CSRT stream, not the general detector overlay.
-  if((s.focus?.directed && (showFocus || s.tracking)) || !detection || !showDetection){
+  if(showFocus || focusPriority(s) || s.tracking_diagnostics?.attention_mode === 'EXCLUDE' || !detection || !showDetection){
     detectionKey='';visibleDetection=null;selectedDetection=null;img.hidden=true;img.removeAttribute('src');$('detection-overlay').setAttribute('hidden','');hideTooltip();return;
   }
   const url='/api/detect/frame?r='+detection.revision;
@@ -1044,7 +1105,7 @@ function renderDetection(s) {
     detectionKey=url;visibleDetection=null;selectedDetection=null;$('detection-overlay').setAttribute('hidden','');hideTooltip();
     img.hidden=true;
     img.onload=()=>{
-      if(detectionKey!==url||!showDetection||img.getAttribute('src')!==url)return;
+      if(detectionKey!==url||!showDetection||showFocus||focusPriority(currentStatus)||img.getAttribute('src')!==url)return;
       visibleDetection=detection;$('live').textContent='КАДР ДЕТЕКЦИИ';img.hidden=false;$('video').hidden=true;$('focus-image').hidden=true;layoutOverlay();
     };
     img.onerror=()=>{if(detectionKey===url){detectionKey='';visibleDetection=null;selectedDetection=null;img.hidden=true;$('video').hidden=false;}};
@@ -1053,7 +1114,7 @@ function renderDetection(s) {
   if(visibleDetection){img.hidden=false;$('video').hidden=true;$('focus-image').hidden=true;}
   $('live').textContent=visibleDetection?'КАДР ДЕТЕКЦИИ':'ЗАГРУЗКА КАДРА';
 }
-new ResizeObserver(()=>{layoutOverlay();layoutMotion();}).observe($('viewport'));
+new ResizeObserver(()=>{layoutOverlay();layoutMotion();layoutFocus();}).observe($('viewport'));
 for(const id of ['show-boxes','show-tooltips','show-labels','show-confidence']){
   $(id).checked=readPreference('visionlab.'+id,$(id).checked);
   $(id).onchange=()=>{storePreference('visionlab.'+id,$(id).checked);layoutOverlay();};
@@ -1183,7 +1244,7 @@ function renderDebugCards(packet) {
     debugCard(target,'Motion · OpenCV',[['Включён',m?.enabled],['Движение',m?.active],['Изменение, %',m?.intensity],['Областей',m?.boxes?.length],['Номер измерения',m?.sample_sequence]]);
     debugCard(target,'YOLOE · последнее измерение',[['Кадр',y?.captured],['Количество',debugCounts(y?.counts)],['Порог',y?.confidence],['Время, сек.',y?.seconds],['Устройство',y?.device],['FPS детектора',data.detector_fps]]);
     debugTable(target,'Рамки YOLOE',['Класс','Уверенность, %','XYXY (0–1)'],(y?.detections||[]).map(o=>[o.label,Math.round(o.confidence*1000)/10,o.box]));
-    debugCard(target,'Tracking',[['Состояние',debugState(t?.state),debugTone(t?.state)],['FPS',data.tracker_fps],['Кадр',t?.sequence],['Фокус',data.focus?.target],['Сопровождение фокуса',data.focus_tracking],['Направленный поиск',data.focus?.directed],['Состояние фокуса',debugState(data.focus?.state),debugTone(data.focus?.state)],['Класс поиска',data.focus?.object_class],['Кандидатов',data.focus?.candidate_count],['Уведомление о потере',data.focus?.notify_loss]]);
+    debugCard(target,'Tracking',[['Состояние',debugState(t?.state),debugTone(t?.state)],['FPS',data.tracker_fps],['MultiTracker, мс',t?.multi_update_ms],['CSRT, мс',t?.focus_update_ms],['Возраст рамки CSRT, сек.',t?.focus_age_seconds],['Кадр',t?.sequence],['Режим внимания',t?.attention_mode],['Ожидает YOLOE',t?.visual_pending],['Фокус',data.focus?.target],['Сопровождение фокуса',data.focus_tracking],['Направленный поиск',data.focus?.directed],['Состояние фокуса',debugState(data.focus?.state),debugTone(data.focus?.state)],['Класс поиска',data.focus?.object_class],['Кандидатов',data.focus?.candidate_count],['Уведомление о потере',data.focus?.notify_loss]]);
     debugTable(target,'Текущие рамки трекера',['ID','Класс','Уверенность, %','XYXY (0–1)'],(t?.objects||[]).map(o=>[o.track_id,o.label,Math.round(o.confidence*1000)/10,o.box]));
     debugCard(target,'Sensor Fusion · последний запрос',[['Кадр',f?.frame?.sequence],['Время',f?.frame?.captured],['YOLOE',debugState(f?.yoloe?.state),debugTone(f?.yoloe?.state)],['Возраст YOLOE, сек.',f?.yoloe?.age_seconds],['Количество',debugCounts(f?.yoloe?.counts)],['Motion',debugState(f?.motion?.state),debugTone(f?.motion?.state)],['Tracking',debugState(f?.tracking?.state),debugTone(f?.tracking?.state)],['Память',debugState(f?.scene_memory?.state),debugTone(f?.scene_memory?.state)]]);
   } else if(debugTab==='memory') {

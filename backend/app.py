@@ -28,14 +28,14 @@ from pydantic import BaseModel, Field
 from backend.grounding import parse_box
 from backend.visual_prompt import (MAX_CANDIDATES, MAX_TRACK_START_AGE, candidate_image,
                                    normalized_box, parse_selection, selection_prompt)
-from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question, question_fallback
+from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question, question_fallback, preserve_follow_intent, scope_command, guard_scope
 from backend.models import MODELS, catalog
 from backend.detection import DetectionRequest, DetectorSchedule, validate_detections, counts
 from backend.generation import GenerationProfile, default_profile, migrate_generation_defaults, model_prompt, repeated_suffix
 from backend.attention import crop_region, restore_box, overlap
 from backend.tracking import pixel_box, create_tracker
 from backend.video import MAX_VIDEO_BYTES, VideoCommand, VideoPlayback
-from backend.multitracking import MultiTracker, gray_frame
+from backend.multitracking import MultiTracker, gray_frame, overlap as box_iou
 from backend.motion import MotionCommand, MotionSensor, MotionSettings
 from backend import event_archive
 from backend.event_archive import EvidenceFrame, MotionEvidence
@@ -155,6 +155,12 @@ class Lab:
         self.track_job = None
         self.track_epoch = 0
         self.track_frame: bytes | None = None
+        self.focus_sample_at = 0.0
+        self.focus_update_ms = 0.0
+        self.focus_worker: threading.Thread | None = None
+        self.focus_worker_stop = threading.Event()
+        self.focus_input = None
+        self.focus_wakeup = threading.Event()
         self.history = deque(maxlen=60)
         self.retry_at = 0.0
         self.losses = 0
@@ -189,6 +195,7 @@ class Lab:
         self.detector_auto: DetectorSchedule | None = None
         self.detector_next = 0.0
         self.multi_tracker = MultiTracker()
+        self.multi_update_ms = 0.0
         self.multi_tracking_enabled = True
         self.motion = MotionSensor()
         self.motion_evidence: MotionEvidence | None = None
@@ -223,6 +230,8 @@ class Lab:
         for kind in (EventType.DETECTION_BASELINE, EventType.OBJECT_COUNT_CHANGED):
             self.dispatcher.subscribe(kind, self.queue_scene_analysis)
         self.manual_detection: tuple[DetectionRequest, int] | None = None
+        self.visual_pending: tuple[Command, str, int, int, int, float] | None = None
+        self.attention_mode = 'ALL'
         for kind in (EventType.MOTION_START, EventType.MOTION_END):
             self.dispatcher.subscribe(kind, self.consume_rule_event)
         self.worker: threading.Thread | None = None
@@ -426,6 +435,7 @@ class Lab:
             self.detection_revision += 1
         self.detection = self.detection_frame = None
         self.multi_tracker.reset()
+        self.multi_update_ms = 0.0
         self.detector_samples.clear()
         self.live_revision += 1
         for state in self.count_stabilizer.states.values():
@@ -451,9 +461,10 @@ class Lab:
                 'analyze_changes': self.scene_rule_enabled, 'analysis_cooldown': self.scene_rule_cooldown,
                 'analysis_pending': self.scene_job is not None,
                 'moving': rule.moving, 'quiet_seconds': rule.quiet_seconds,
-                'queued': int(self.manual_detection is not None) + int(rule.running and not self.detector_busy and
+                'queued': int(self.visual_pending is not None) + int(self.manual_detection is not None) + int(rule.running and not self.detector_busy and
                     self.frame_sequence != rule.last_sequence and time.monotonic() >= self.detector_next),
                 'manual_pending': self.manual_detection is not None, 'rule_job': self.rule_job,
+                'visual_pending': self.visual_pending is not None,
                 'submitted': rule.submitted if same_source else 0,
                 'completed': rule.completed if same_source else 0,
                 'failed': rule.failed if same_source else 0,
@@ -493,6 +504,9 @@ class Lab:
     def schedule_detector(self) -> None:
         """Serve one manual request before coalesced automatic work."""
         self.tick_rule()
+        if self.visual_pending is not None:
+            self.service_visual_pending()
+            return
         if self.detector_busy:
             return
         if self.manual_detection is not None:
@@ -556,9 +570,12 @@ class Lab:
     def reset_tracking(self) -> None:
         """Invalidate pending tracker work while holding the state lock."""
         self.tracking = False
+        self.attention_mode = 'ALL'
         self.track_epoch += 1
         self.track_job = None
         self.track_frame = None
+        self.focus_input = None
+        self.focus_sample_at = self.focus_update_ms = 0.0
         self.history.clear()
         self.trajectory.clear()
         self.live_sample = None
@@ -786,6 +803,8 @@ class Lab:
     def capture(self, settings: Settings, playback: VideoPlayback | None = None) -> None:
         """Feed camera or paced file frames through the existing tracking pipeline."""
         cap = None
+        worker_stop = None
+        wakeup = None
         try:
             if playback is None:
                 cap = cv2.VideoCapture(settings.camera, cv2.CAP_V4L2)
@@ -796,9 +815,16 @@ class Lab:
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, settings.height)
                 cap.set(cv2.CAP_PROP_FPS, settings.fps)
             count, start = 0, time.monotonic()
-            tracker = None
-            tracker_epoch = -1
             last_history = 0.0
+            worker_stop = threading.Event()
+            wakeup = threading.Event()
+            with self.lock:
+                self.focus_worker_stop = worker_stop
+                self.focus_wakeup = wakeup
+                self.focus_input = None
+            self.focus_worker = threading.Thread(target=self.focus_worker_loop,
+                                                 args=(worker_stop, wakeup), daemon=True)
+            self.focus_worker.start()
             while not self.camera_stop.is_set() and not self.shutdown.is_set():
                 if playback is not None and self.shutdown.wait(0.005):
                     break
@@ -853,84 +879,29 @@ class Lab:
                                 self.clear_detection()
                             elif self.multi_tracking_enabled:
                                 lifetime = max(2.0, 3 * (self.detector_auto.interval + self.detector_duration))
+                                multi_started = time.perf_counter()
                                 self.multi_tracker.advance(image, self.frame_sequence, now, lifetime)
+                                self.multi_update_ms = (time.perf_counter() - multi_started) * 1000
                         if now - last_history >= 0.25:
                             self.history.append((now, self.frame))
                             last_history = now
-                        track_epoch = self.track_epoch
-                        job = self.track_job
-                        self.track_job = None
-                        tracking = self.tracking
-                        replay = list(self.history) if job else []
+                        if self.tracking:
+                            # One latest-frame mailbox; no queue or wait for CSRT.
+                            self.focus_input = (self.track_epoch, image, self.frame,
+                                                self.frame_time, now)
+                            wakeup.set()
                         if now - start >= 1:
                             self.fps = count / (now - start)
                             count, start = 0, now
-                if tracker_epoch != track_epoch:
-                    tracker = None
-                    tracker_epoch = track_epoch
-                rectangle = None
-                if tracking:
-                    try:
-                        if job:
-                            source, box, submitted = job
-                            original = cv2.imdecode(np.frombuffer(source, np.uint8), cv2.IMREAD_COLOR)
-                            if now - submitted > 14:
-                                raise RuntimeError('Кадр поиска устарел')
-                            tracker = create_tracker()
-                            tracker.init(original, pixel_box(box, original.shape[1], original.shape[0]))
-                            for moment, jpeg in replay:
-                                if moment > submitted:
-                                    sample = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-                                    success, _ = tracker.update(sample)
-                                    if not success:
-                                        raise RuntimeError('Объект потерян при переходе к LIVE')
-                        if tracker is not None:
-                            success, rectangle = tracker.update(image)
-                            if not success:
-                                raise RuntimeError('Объект потерян')
-                    except (cv2.error, RuntimeError) as exc:
-                        tracker = None
-                        rectangle = None
-                        with self.lock:
-                            if track_epoch == self.track_epoch and self.tracking and self.focus:
-                                self.focus.update(state='lost', live_box=None)
-                                self.trajectory.clear()
-                                self.live_sample = None
-                                self.track_frame = None
-                                self.losses += 1
-                                self.retry_at = time.monotonic() + 2
-                                if self.focus.get('directed'):
-                                    self.directed_tracking_lost()
-                                else:
-                                    self.tracking_event(str(exc))
-                if rectangle is not None:
-                    x, y, w, h = map(int, rectangle)
-                    with self.lock:
-                        if track_epoch != self.track_epoch or not self.tracking or not self.focus:
-                            continue
-                        if self.focus['state'] != 'tracking':
-                            self.tracking_event('Начато отслеживание: ' + self.focus['target'])
-                            self.verify_at = now + self.attention.verify_interval
-                        self.focus.update(state='tracking', live_box=[x, y, w, h])
-                        self.live_sample = (encoded.tobytes(), self.frame_time, (x, y, w, h), image.shape[1], image.shape[0])
-                        if now - self.last_trajectory >= 0.15:
-                            self.trajectory.append((x+w//2, y+h//2))
-                            self.last_trajectory = now
-                        points = list(self.trajectory) if self.attention.trajectory else []
-                    annotated = image.copy()
-                    for first, second in zip(points, points[1:]):
-                        cv2.line(annotated, first, second, (230, 180, 60), 2)
-                    cv2.rectangle(annotated, (x, y), (x+w-1, y+h-1), (70, 230, 70), 2)
-                    valid, overlay = cv2.imencode('.jpg', annotated)
-                    with self.lock:
-                        if track_epoch == self.track_epoch and self.tracking and self.focus:
-                            self.track_frame = overlay.tobytes() if valid else None
         except Exception as exc:
             LOG.exception('Capture failed')
             with self.lock:
                 if playback is None or self.video_file is playback:
                     self.error = str(exc)
         finally:
+            if worker_stop is not None:
+                worker_stop.set()
+                wakeup.set()
             if cap is not None:
                 cap.release()
             with self.lock:
@@ -950,6 +921,117 @@ class Lab:
                     self.reset_tracking()
                     self.focus = None
                     self.focus_frame = None
+
+    def focus_worker_loop(self, stop: threading.Event, wakeup: threading.Event) -> None:
+        """Run single-object CSRT outside capture, at most 10 Hz after replay."""
+        tracker = None
+        tracker_epoch = -1
+        while not stop.is_set() and not self.shutdown.is_set():
+            if not wakeup.wait(0.1):
+                continue
+            wakeup.clear()
+            started = time.monotonic()
+            with self.lock:
+                if stop is not self.focus_worker_stop or stop.is_set():
+                    return
+                sample = self.focus_input
+                self.focus_input = None
+                if not self.tracking or sample is None or sample[0] != self.track_epoch:
+                    continue
+                epoch, image, jpeg, stamp, moment = sample
+                job = self.track_job
+                self.track_job = None
+                replay = list(self.history) if job else []
+            if tracker_epoch != epoch:
+                tracker = None
+                tracker_epoch = epoch
+            try:
+                if job:
+                    source, box, submitted = job
+                    original = cv2.imdecode(np.frombuffer(source, np.uint8), cv2.IMREAD_COLOR)
+                    if original is None or started - submitted > MAX_TRACK_START_AGE:
+                        raise RuntimeError('Кадр поиска устарел')
+                    tracker = create_tracker()
+                    tracker.init(original, pixel_box(box, original.shape[1], original.shape[0]))
+                    for timestamp, data in replay:
+                        if stop.is_set():
+                            return
+                        with self.lock:
+                            if epoch != self.track_epoch or not self.tracking:
+                                break
+                        if submitted < timestamp < moment:
+                            decoded = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                            success, _ = tracker.update(decoded)
+                            if not success:
+                                raise RuntimeError('Объект потерян при переходе к LIVE')
+                with self.lock:
+                    if stop.is_set() or epoch != self.track_epoch or not self.tracking:
+                        continue
+                if tracker is not None:
+                    success, rectangle = tracker.update(image)
+                    if not success:
+                        raise RuntimeError('Объект потерян')
+                    x, y, w, h = map(int, rectangle)
+                    with self.lock:
+                        if (stop.is_set() or epoch != self.track_epoch or not self.tracking
+                                or not self.focus or stop is not self.focus_worker_stop):
+                            continue
+                        if self.focus['state'] != 'tracking':
+                            self.tracking_event('Начато отслеживание: ' + self.focus['target'])
+                            self.verify_at = moment + self.attention.verify_interval
+                        self.focus.update(state='tracking', live_box=[x, y, w, h])
+                        self.live_sample = (jpeg, stamp, (x, y, w, h), image.shape[1], image.shape[0])
+                        self.focus_sample_at = moment
+                        self.focus_update_ms = (time.monotonic() - started) * 1000
+                        if moment - self.last_trajectory >= 0.15:
+                            self.trajectory.append((x+w//2, y+h//2))
+                            self.last_trajectory = moment
+            except Exception as exc:
+                tracker = None
+                with self.lock:
+                    if (not stop.is_set() and epoch == self.track_epoch and self.tracking
+                            and self.focus and stop is self.focus_worker_stop):
+                        self.focus.update(state='lost', live_box=None)
+                        self.trajectory.clear()
+                        self.live_sample = None
+                        self.track_frame = None
+                        self.losses += 1
+                        self.retry_at = time.monotonic() + 2
+                        if self.focus.get('directed'):
+                            self.directed_tracking_lost()
+                        else:
+                            self.tracking_event(str(exc))
+            stop.wait(max(0.0, 0.1 - (time.monotonic() - started)))
+
+    def focus_overlay(self) -> dict[str, Any] | None:
+        """Expose a recent focus rectangle as an approximate live overlay."""
+        if not self.tracking or not self.focus or self.focus['state'] != 'tracking' or not self.live_sample:
+            return None
+        age = time.monotonic() - self.focus_sample_at
+        if age > 0.5:
+            return None
+        _, _, (x, y, w, h), width, height = self.live_sample
+        return {'target': self.focus['target'], 'box': [x/width, y/height, (x+w)/width, (y+h)/height],
+                'age_seconds': round(age, 3), 'trajectory': [[px/width, py/height] for px, py in self.trajectory]
+                if self.attention.trajectory else []}
+
+    def attention_tracks(self, tracks: list[dict]) -> list[dict]:
+        """Filter presentation only; never change detector observations or counts."""
+        if self.attention_mode == 'NONE':
+            return []
+        if self.attention_mode != 'EXCLUDE':
+            return tracks
+        focus = self.focus_overlay()
+        if not focus or not self.focus:
+            return []
+        # A spatial match is a hypothesis, not persistent identity. Abstain on ambiguity.
+        matches = sorted((box_iou(item['box'], focus['box']), index)
+                         for index, item in enumerate(tracks)
+                         if item['label'] == self.focus.get('object_class'))
+        if not matches or matches[-1][0] < .3 or (len(matches) > 1 and matches[-2][0] >= .15):
+            return []
+        excluded = matches[-1][1]
+        return [item for index, item in enumerate(tracks) if index != excluded]
 
     def camera_off(self) -> None:
         with self.lock:
@@ -1428,13 +1510,14 @@ class Lab:
         self.detection_revision += 1
         self.detection = self.detection_frame = None
         self.multi_tracker.reset()
+        self.multi_update_ms = 0.0
         self.detector_samples.clear()
         self.live_revision += 1
 
     def submit_detection(self, value: DetectionRequest, automatic: bool = False) -> None:
         """Reserve the current frame for a one-shot detector job."""
         with self.lock:
-            if self.detector_busy or not self.frame or not self.detector_ready():
+            if self.visual_pending is not None or self.detector_busy or not self.frame or not self.detector_ready():
                 raise RuntimeError('Включите YOLOE, загрузите кадр и дождитесь готовности')
             self.detection_revision += 1
             self.detector_busy = True
@@ -1550,20 +1633,70 @@ class Lab:
         if (self.settings.model_id != 'qwen' or not self.ready() or not self.frame
                 or not self.detector_ready()):
             raise RuntimeError('Нужны готовые Qwen, YOLOE и кадр')
-        if self.detector_busy or self.manual_detection is not None:
-            raise RuntimeError('YOLOE занят; повторите запрос')
-        track = command.action == 'select_track'
+        track = command.action in ('select_track', 'track_except')
         if track:
             if self.static_image or (self.video_file is not None and not self.video_file.playing):
                 raise RuntimeError('Для сопровождения нужна камера или воспроизводимое видео')
             if self.auto:
                 raise RuntimeError('Выключите периодический Analyze')
+        if command.action == 'track_except':
+            self.require_group_tracking(command.object_class)
+        if self.detector_busy:
+            self.visual_pending = (command, text, self.orientation_epoch, self.track_epoch,
+                                   self.model_revision, time.monotonic())
+            self.busy = True
+            self.pending = {'captured': self.frame_time, 'kind': 'question', 'question': text,
+                            'answer': 'Ожидаю завершения текущей детекции YOLOE…',
+                            'seconds': 0, 'pending': True}
+            return
+        if track:
             create_tracker()
+        self.begin_visual_prompt(command, text)
+
+    def service_visual_pending(self) -> None:
+        """Serve a bounded user job ahead of the next background detection."""
+        job = self.visual_pending
+        if job is None:
+            return
+        command, text, epoch, track_epoch, model_revision, queued_at = job
+        invalid = (epoch != self.orientation_epoch or track_epoch != self.track_epoch
+                   or model_revision != self.model_revision or not self.frame
+                   or time.monotonic() - queued_at > 15 or self.shutdown.is_set())
+        if not invalid and self.detector_busy:
+            return
+        self.visual_pending = None
+        try:
+            if invalid:
+                raise RuntimeError('Ожидание отменено: источник изменился или истекло время')
+            self.submit_visual_prompt(command, text)
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.dialog_event(text, self.frame_time, 'Команда не выполнена: ' + str(exc), queued_at)
+            self.busy = False
+            self.pending = None
+
+    def require_group_tracking(self, object_class: str = '') -> None:
+        """Use the existing configured group detector, never silently change its classes."""
+        schedule = self.detector_auto or self.rule.schedule
+        if (not schedule or not self.multi_tracking_enabled or not self.frame or self.static_image
+                or (self.video_file is not None and not self.video_file.playing)
+                or not self.detector_ready()):
+            raise RuntimeError('Для группового сопровождения включите YOLOE и Track или профиль Auto')
+        if object_class and object_class not in schedule.request.classes:
+            raise RuntimeError('Класс исключения должен входить в текущие классы YOLOE')
+
+    def begin_visual_prompt(self, command: Command, text: str) -> None:
+        """Reserve a fresh frame and the detector slot under the state lock."""
+        track = command.action in ('select_track', 'track_except')
         schedule = self.detector_auto or self.rule.schedule
         request = DetectionRequest(classes=[command.object_class],
                                    confidence=schedule.request.confidence if schedule else 0.4)
         prompt = selection_prompt()
         self.reset_tracking()
+        self.attention_mode = 'EXCLUDE' if command.action == 'track_except' else 'INCLUDE'
+        if not self.static_image and (self.video_file is None or self.video_file.playing):
+            self.requested_view = 'live'
+            self.view_revision += 1
+        self.live_revision += 1
         frame, stamp = self.frame, self.frame_time
         submitted = time.monotonic()
         self.focus = {'target': command.target, 'captured': stamp, 'state': 'searching',
@@ -1647,7 +1780,9 @@ class Lab:
                                 except RuntimeError as exc:
                                     answer += ' Сопровождение не начато: ' + str(exc)
                                 else:
-                                    answer += ' Запрошено сопровождение; дождитесь подтверждения трекера.'
+                                    answer += (' Исключение запрошено; дождитесь подтверждения трекера.'
+                                               if self.attention_mode == 'EXCLUDE' else
+                                               ' Запрошено сопровождение; дождитесь подтверждения трекера.')
                         elif state == 'ambiguous':
                             answer = 'Несколько подходящих кандидатов. Уточните положение или внешний признак объекта.'
                         elif state == 'missing':
@@ -1704,7 +1839,25 @@ class Lab:
             stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
             self.pending = {'captured': stamp, 'kind': 'question', 'question': text,
                             'answer': 'Определяю команду…', 'seconds': 0, 'pending': True}
-            context = {'focus': self.focus, 'tracking': self.tracking, 'auto': self.auto}
+            explicit = scope_command(text)
+            if explicit is None and text.strip().lower().strip(' .!?') == 'за другими':
+                previous = next((e for e in reversed(self.events) if e.get('kind') == 'question'), {})
+                earlier = scope_command(previous.get('question', ''))
+                explicit = (earlier if earlier and earlier.action == 'track_except' else
+                            Command(action='clarify', message='Уточните, за кем следить и кого исключить.'))
+            if explicit is not None:
+                try:
+                    result = self.execute_dialog(explicit, text)
+                    if result is None:
+                        return
+                    self.dialog_event(text, stamp, result, self.started)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self.dialog_event(text, stamp, 'Команда не выполнена: ' + str(exc), self.started)
+                self.busy = False
+                self.pending = None
+                return
+            context = {'focus': self.focus, 'tracking': self.tracking, 'auto': self.auto,
+                       'attention_mode': self.attention_mode}
             messages = [{'role': 'system', 'content': ROUTER_PROMPT},
                         *context_messages(self.events),
                         {'role': 'user', 'content': json.dumps({'state': context, 'request': text}, ensure_ascii=False)}]
@@ -1735,7 +1888,7 @@ class Lab:
                         raise ValueError('Маршрутизация: достигнут лимит генерации')
                     raise ValueError(f'Маршрутизация не завершена ({finish})')
                 answer, _ = split_reasoning(choice['message'].get('content') or '', '')
-                command = parse_command(answer)
+                command = guard_scope(preserve_follow_intent(parse_command(answer), text), text)
                 if command.action in ('find', 'track'):
                     raise ValueError('Для направленного поиска требуется класс YOLOE')
             except ValueError:
@@ -1760,7 +1913,9 @@ class Lab:
         except Exception as exc:
             LOG.exception('Dialogue routing failed')
             with self.lock:
-                self.dialog_event(text, stamp, 'Команда не выполнена: ' + str(exc), start)
+                message = ('Модель вернула некорректную команду. Уточните запрос.'
+                           if isinstance(exc, ValueError) and hasattr(exc, 'errors') else str(exc))
+                self.dialog_event(text, stamp, 'Команда не выполнена: ' + message, start)
         finally:
             if not handed_off:
                 with self.lock:
@@ -1789,7 +1944,20 @@ class Lab:
             self.busy = False
             self.submit(text, 'question', text)
             return None
-        if action in ('select_find', 'select_track'):
+        if action in ('track_all', 'track_none'):
+            if action == 'track_all':
+                self.require_group_tracking()
+            self.reset_tracking()
+            self.focus = self.focus_frame = None
+            self.attention_mode = 'ALL' if action == 'track_all' else 'NONE'
+            self.requested_view = 'live'
+            self.view_revision += 1
+            self.live_revision += 1
+            answer = ('Групповое сопровождение: все настроенные классы. Детекция работает по текущему расписанию.' if action == 'track_all'
+                      else 'Сопровождение внимания остановлено. Фоновая детекция продолжает работать.')
+            self.tracking_event(answer)
+            return answer
+        if action in ('select_find', 'select_track', 'track_except'):
             self.submit_visual_prompt(command, text)
             return None
         if action == 'follow_focus':
@@ -1818,6 +1986,9 @@ class Lab:
         if action == 'clear':
             self.focus = self.focus_frame = None
             self.reset_tracking()
+            self.requested_view = 'live'
+            self.view_revision += 1
+            self.live_revision += 1
             return 'Фокус снят, отслеживание остановлено.'
         if action == 'auto_on':
             if self.static_image or (self.video_file and not self.video_file.playing):
@@ -1927,7 +2098,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.38', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.40', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -1970,7 +2141,12 @@ def status() -> dict[str, Any]:
                            and lab.frame is not None and lab.multi_tracker.sequence == lab.frame_sequence)
         tracking_diagnostics = {'state': 'recent' if tracker_current else 'unavailable',
                                 'sequence': lab.frame_sequence if tracker_current else None,
-                                'objects': lab.multi_tracker.packet() if tracker_current else []}
+                                'objects': lab.multi_tracker.packet() if tracker_current else [],
+                                'attention_mode': lab.attention_mode,
+                                'visual_pending': lab.visual_pending is not None,
+                                'focus_update_ms': round(lab.focus_update_ms, 2),
+                                'multi_update_ms': round(lab.multi_update_ms, 2) if tracker_current else None,
+                                'focus_age_seconds': round(time.monotonic()-lab.focus_sample_at, 3) if lab.focus_sample_at and lab.tracking else None}
         return {'startup': profile_status(), 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
 
 
@@ -2174,7 +2350,7 @@ def live_detection(after: int = -1) -> Response:
     """
     with lab.lock:
         media = lab.video_file
-        if (not (lab.detector_auto or lab.motion.enabled) or not lab.frame or lab.static_image
+        if (not (lab.detector_auto or lab.motion.enabled or lab.tracking) or not lab.frame or lab.static_image
                 or (media is not None and not media.playing)):
             return Response(status_code=204, headers={'Cache-Control': 'no-store'})
         if after == lab.live_revision:
@@ -2184,8 +2360,10 @@ def live_detection(after: int = -1) -> Response:
         if lab.detector_auto and not lab.multi_tracking_enabled and lab.detection:
             totals = lab.detection['counts']
         metadata = {'revision': lab.live_revision, 'epoch': lab.orientation_epoch,
-                    'source': media.id if media else 'camera', 'detections': tracks,
-                    'counts': totals,
+                    'source': media.id if media else 'camera', 'detections': lab.attention_tracks(tracks),
+                    'counts': totals, 'attention_mode': lab.attention_mode,
+                    'focus': lab.focus_overlay() if lab.attention_mode != 'EXCLUDE' else None,
+                    'focus_active': bool(lab.attention_mode == 'INCLUDE' and (lab.tracking or (lab.focus and lab.focus.get('directed') and lab.focus.get('state') in ('found', 'lost'))) or (lab.attention_mode == 'ALL' and lab.tracking)),
                     'motion': lab.motion.packet() if lab.motion.enabled and lab.motion.epoch == lab.orientation_epoch else None,
                     'tracking_enabled': lab.multi_tracking_enabled and bool(lab.detector_auto),
                     'video_frame': media.index if media else None}
@@ -2520,7 +2698,7 @@ def camera_preview(epoch: int, after: int = -1) -> Response:
                 or epoch != lab.orientation_epoch or lab.frame is None
                 or after == lab.frame_sequence):
             return Response(status_code=204, headers=headers)
-        frame = lab.track_frame if lab.tracking and lab.track_frame else lab.frame
+        frame = lab.frame
         headers['X-Frame-Sequence'] = str(lab.frame_sequence)
     return Response(frame, media_type='image/jpeg', headers=headers)
 
@@ -2536,7 +2714,7 @@ def stream(file: str | None = None) -> StreamingResponse:
         previous = None
         while not lab.shutdown.is_set():
             with lab.lock:
-                frame = lab.track_frame if lab.tracking and lab.track_frame else lab.frame
+                frame = lab.frame
                 active = (lab.video_file is playback and not lab.camera_stop.is_set() and not lab.static_image
                           and (playback is not None or (lab.camera_thread is not None and lab.camera_thread.is_alive())))
             if not active:

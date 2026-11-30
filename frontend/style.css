@@ -315,3 +315,9 @@ header { justify-content:space-between; flex-wrap:nowrap; gap:6px 16px; }
 #launch-dialog {width:min(500px,95vw);}
 #launch-dialog small {display:block;margin:10px 0;}
 #launch-dialog button {margin:3px 0;}
+
+#focus-indicator { color: var(--green); max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#focus-overlay { position: absolute; pointer-events: none; z-index: 4; overflow: hidden; }
+#focus-overlay[hidden] { display: none; }
+#focus-overlay rect { fill: none; stroke: #65e39a; stroke-width: 3; }
+#focus-overlay polyline { fill: none; stroke: #5dcaff; stroke-width: 2; }

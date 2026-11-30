@@ -226,3 +226,16 @@
 - Follow a fresh selected box; report loss without automatic substitution.
 - Expose directed focus diagnostics and preserve existing manual controls.
 - Bound displayed diagnostic precision without changing JSON.
+
+## v0.0.39
+- Keep live preview running during directed search and isolate the focus overlay from background detection.
+- Run single-object CSRT in a bounded latest-frame worker with a 10 Hz update ceiling.
+- Preserve explicit find-and-follow commands and expose focus timing in Debug.
+- Pause journal auto-follow when reading older events; resume at the bottom.
+
+## v0.0.40
+
+- Prioritize queued directed searches over background YOLOE sampling.
+- Support explicit ALL, INCLUDE, EXCLUDE and NONE attention modes; retain background observations.
+- Keep exclusion conservative and expose mode and pending job in Debug.
+- Accept harmless clear messages without executing generated prose.

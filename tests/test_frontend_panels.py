@@ -707,7 +707,17 @@ class PanelTest(unittest.TestCase):
                 testEvents.push({captured:'new-motion',kind:'motion',answer:'Motion: новое',seconds:0});
                 renderEvents(testEvents);
             }""")
+            self.assertEqual(page.locator('#events').evaluate('el=>el.scrollTop'), 0)
+            self.assertIn('новое', page.locator('#events .entry').last.inner_text())
+            self.assertEqual(dot.get_attribute('data-state'), 'unread')
+            page.evaluate("$('events').scrollTop=$('events').scrollHeight")
+            page.wait_for_function('eventsFollow')
+            page.evaluate("""() => {
+                testEvents.push({captured:'follow-motion',kind:'motion',answer:'Motion: follow',seconds:0});
+                renderEvents(testEvents);
+            }""")
             self.assertLess(page.locator('#events').evaluate('el=>el.scrollHeight-el.clientHeight-el.scrollTop'), 4)
+            self.assertEqual(dot.get_attribute('data-state'), 'read')
             page.click('#events-copy')
             self.assertIn('Motion: новое', page.evaluate('window.copiedText'))
             page.locator('#events .event-evidence-button').last.click()
@@ -725,6 +735,14 @@ class PanelTest(unittest.TestCase):
             page.locator('#archive-items .event-evidence-button').wait_for()
             self.assertIn('Motion:', page.locator('#archive-items').inner_text())
             page.click('#archive-close')
+            # Finding a target in a temporal source must not freeze its preview.
+            self.assertTrue(page.evaluate("""() => {
+                const s={...testStatus, camera:true, source_ready:true, tracking:false,
+                    focus:{directed:true,target:'cup',state:'found',captured:'fresh-focus'},
+                    detector_auto:true};
+                renderFocus(s);
+                return !showFocus && $('focus-image').hidden && realtimeWanted(s);
+            }"""))
             # A selected focus must not be covered by an old detector snapshot.
             self.assertTrue(page.evaluate("""() => {
                 stopLiveView();

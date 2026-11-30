@@ -232,3 +232,16 @@ Initial control and observation panel.
 - Follow a fresh selected box; report loss without automatic substitution.
 - Expose directed focus diagnostics and preserve existing manual controls.
 - Bound displayed diagnostic precision without changing JSON.
+
+## v0.0.38 -> v0.0.39
+
+- Fix live focus display and decouple CSRT from frame capture.
+- Preserve explicit find-and-follow intent and prioritize the selected focus overlay.
+- Preserve manual journal scroll position while accepting new events.
+
+## v0.0.39 -> v0.0.40
+
+- Prioritize queued directed searches over background YOLOE sampling.
+- Support explicit ALL, INCLUDE, EXCLUDE and NONE attention modes; retain background observations.
+- Keep exclusion conservative and expose mode and pending job in Debug.
+- Accept harmless clear messages without executing generated prose.

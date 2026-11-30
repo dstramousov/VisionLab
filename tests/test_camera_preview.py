@@ -1,5 +1,7 @@
 """Regression coverage for the latest-frame camera transport."""
 import unittest
+import json
+import time
 from unittest.mock import MagicMock, patch
 
 import cv2
@@ -57,8 +59,21 @@ class CameraPreviewTest(unittest.TestCase):
         self.assertEqual(self.client.get('/api/camera/frame?epoch=7').status_code, 204)
         self.assertEqual(self.client.get('/api/camera/frame?epoch=8').status_code, 200)
 
-    def test_existing_single_tracker_preview(self) -> None:
+    def test_single_tracker_never_replaces_fresh_camera_frame(self) -> None:
         self.lab.tracking = True
         self.lab.track_frame = self.jpeg(120)
         response = self.client.get('/api/camera/frame?epoch=7')
-        self.assertEqual(response.content, self.lab.track_frame)
+        self.assertEqual(response.content, self.lab.frame)
+
+    def test_focus_packet_contains_raw_frame_and_separate_box(self) -> None:
+        self.lab.tracking = True
+        self.lab.focus = {'target': 'cup', 'state': 'tracking', 'directed': True}
+        self.lab.live_sample = (self.jpeg(30), 'stamp', (10, 20, 30, 40), 100, 100)
+        self.lab.focus_sample_at = time.monotonic()
+        response = self.client.get('/api/detect/live')
+        self.assertEqual(response.status_code, 200)
+        length = int.from_bytes(response.content[:4], 'big')
+        packet = json.loads(response.content[4:4+length])
+        self.assertTrue(packet['focus_active'])
+        self.assertEqual(packet['focus']['box'], [.1, .2, .4, .6])
+        self.assertEqual(response.content[4+length:], self.lab.frame)

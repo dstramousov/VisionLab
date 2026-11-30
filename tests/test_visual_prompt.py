@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from backend.app import Lab
-from backend.dialog import Command, parse_command
+from backend.dialog import Command, parse_command, preserve_follow_intent
 from backend.visual_prompt import parse_selection, normalized_box
 
 
@@ -124,3 +124,10 @@ class VisualPromptTest(unittest.TestCase):
         self.assertTrue(self.lab.tracking)
         self.assertEqual(self.lab.focus['state'], 'initializing')
         self.assertEqual(self.lab.track_job[:2], (self.lab.frame, normalized_box(self.items[1])))
+
+    def test_explicit_follow_intent(self) -> None:
+        command = Command(action='select_find', target='red cup', object_class='cup')
+        for text in ('Найди красную кружку и следи за ней', 'Find a cup and follow it'):
+            self.assertEqual(preserve_follow_intent(command, text).action, 'select_track')
+        for text in ('Найди кружку', 'Найди кружку и не следи за ней'):
+            self.assertEqual(preserve_follow_intent(command, text).action, 'select_find')

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from fastapi.testclient import TestClient
 
-from backend.app import app
+from backend.app import app, lab
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +21,23 @@ class ReleaseTest(unittest.TestCase):
         response = client.get('/api/health')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {'ok': True})
+
+    def test_debug_status_and_frame_guard(self) -> None:
+        """Diagnostic telemetry is read-only and stale frame requests fail closed."""
+        with TestClient(app) as client:
+            status = client.get('/api/status').json()
+            self.assertTrue(0 <= status['cpu_percent'] <= 100)
+            self.assertIn('state', status['tracking_diagnostics'])
+            with lab.lock:
+                old_frame, old_stamp = lab.last, lab.last_time
+                lab.last, lab.last_time = b'test-frame', 'test-stamp'
+            try:
+                self.assertEqual(client.get('/api/last?captured=test-stamp').content, b'test-frame')
+                self.assertEqual(client.get('/api/last?captured=other-stamp').status_code, 404)
+                self.assertEqual(client.get('/api/last').content, b'test-frame')
+            finally:
+                with lab.lock:
+                    lab.last, lab.last_time = old_frame, old_stamp
 
     def test_version_metadata(self) -> None:
         version = (ROOT / 'VERSION').read_text().strip()

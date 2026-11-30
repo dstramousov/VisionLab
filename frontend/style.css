@@ -191,15 +191,23 @@ main [hidden] { display: none !important; }
 .player-buttons select { width:auto; margin:0; }
 
 /* Compact header: telemetry stays separate from the workspace. */
-header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
-.brand { display:flex; align-items:center; gap:10px; flex-wrap:wrap; flex:none; }
+header { justify-content:space-between; flex-wrap:nowrap; gap:6px 16px; }
+.brand { display:flex; align-items:center; gap:10px; flex-wrap:nowrap; flex:none; }
 .brand strong { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
 .brand .version { color:var(--muted); white-space:nowrap; }
 #backend-health { display:inline-block; width:12px; height:12px; border-radius:50%; background:#ef5350; flex:none; }
 #backend-health[data-state="online"] { background:var(--green); }
-#metrics { display:flex; flex:1 1 auto; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:2px 10px; min-width:0; font-size:12px; font-variant-numeric:tabular-nums; }
-#metrics .metric { white-space:nowrap; }
-#metrics .metric + .metric::before { content:"·"; color:var(--muted); margin-right:10px; }
+#metrics { display:flex; flex-wrap:nowrap; justify-content:flex-end; align-items:center; gap:4px; min-width:0; font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; }
+#metrics .metric { flex:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding-inline:3px; }
+#metrics .metric[data-key="fps"] { width:66px; }
+#metrics .metric[data-key="ram"] { width:105px; }
+#metrics .metric[data-key="vram"] { width:145px; }
+#metrics .metric[data-key="analysis"] { width:92px; }
+#metrics .metric[data-key="yoloe"] { width:99px; }
+#metrics .metric[data-key="detector"] { width:94px; }
+#metrics .metric[data-key="tracker"] { width:94px; }
+#metrics .metric[data-key="motion"] { width:91px; }
+#metrics .metric[data-key="tokens"] { width:91px; }
 #metrics .metric-number { color:#ffab55; }
 
 /* Keep the workspace focused on the image; diagnostics live in a separate dialog. */
@@ -208,8 +216,6 @@ header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
 .quick-controls label:has(input:checked) {color:var(--green);}
 .quick-controls label:has(input:disabled) {opacity:.5;}
 .quick-controls input {margin:0;}
-#debug-dialog .bottom {max-height:none;margin-top:8px;}
-#debug-dialog .bottom section {margin-top:6px;}
 #settings-detector .detector-actions {flex-wrap:wrap;}
 #motion-overlay {position:absolute;pointer-events:none;z-index:1;}
 #motion-overlay rect {fill:none;stroke:#ff9b55;stroke-dasharray:6 4;stroke-width:2;vector-effect:non-scaling-stroke;}
@@ -241,6 +247,71 @@ header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
 #debug-open {padding:3px 9px;font-size:12px;flex:none;}
 
 /* Keep dispatcher telemetry separate from transient live detection overlays. */
-.rule-telemetry { display:grid; gap:4px; margin-top:6px; }
-.rule-telemetry small { display:block; overflow-wrap:anywhere; }
-.rule-telemetry small:empty { display:none; }
+
+/* Diagnostic workspace: fixed header, independently scrolling content. */
+#debug-dialog { width:90vw; height:90dvh; max-height:90dvh; padding:16px; overflow:hidden; }
+#debug-dialog[open] { display:flex; flex-direction:column; gap:10px; }
+#debug-dialog .event-modal-header { flex:none; margin:0; font-size:17px; }
+.debug-toolbar, .debug-banner { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; flex:none; }
+#debug-tabs, .debug-actions { display:flex; flex-wrap:wrap; gap:5px; }
+.debug-toolbar button { padding:6px 12px; }
+#debug-tabs button[aria-selected=true] { background:#35516b; border-color:#81a9d0; }
+.debug-actions button[aria-pressed=true] { border-color:#ffab55; color:#ffab55; }
+.debug-banner { border-bottom:1px solid var(--border); padding-bottom:8px; color:var(--muted); font-size:12px; }
+#debug-snapshot[data-state=good], .debug-good { color:var(--green); }
+#debug-snapshot[data-state=warn], .debug-warn, .debug-number { color:#ffab55; }
+#debug-snapshot[data-state=bad], .debug-bad { color:#ef5350; }
+.debug-muted { color:var(--muted); }
+.debug-body { flex:1; min-height:0; overflow:auto; }
+.debug-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; align-items:start; }
+.debug-card { margin:0; padding:14px; background:#1c2531; overflow:hidden; }
+.debug-card h2 { margin:0 0 10px; font-size:15px; }
+.debug-card .debug-subheading { margin-top:18px; }
+.debug-card .last-frame { height:clamp(120px,34vh,420px); }
+.debug-wide { grid-column:1/-1; }
+.debug-pairs { margin:0; display:grid; grid-template-columns:minmax(110px,1fr) minmax(0,1.5fr); gap:0 14px; }
+.debug-pairs dt,.debug-pairs dd { margin:0; padding:6px 0; border-bottom:1px solid #303b4a; overflow-wrap:anywhere; }
+.debug-pairs dt { color:var(--muted); }
+.debug-table-scroll { overflow:auto; }
+.debug-card table { border-collapse:collapse; width:100%; font-size:13px; }
+.debug-card th,.debug-card td { text-align:left; vertical-align:top; padding:8px 10px; border-bottom:1px solid var(--border); overflow-wrap:anywhere; }
+.debug-card th { color:var(--muted); background:#202c3a; }
+#debug-raw { font:12px/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; background:#0d1118; border-radius:6px; }
+#debug-testing-cards { margin-top:10px; }
+#debug-save { display:block; margin-top:10px; }
+#rule-summary { display:block; margin-top:5px; }
+#rule-summary:empty { display:none; }
+@media(max-width:850px) { #debug-dialog { width:96vw; height:94dvh; max-height:94dvh; padding:10px; } .debug-grid { grid-template-columns:1fr; } }
+
+/* Stable one-row header: reserve control and metric slots independently of values. */
+.app-header { height:44px; min-height:44px; max-height:44px; padding:6px 12px; gap:10px; justify-content:flex-start; }
+.app-header .brand { gap:8px; }
+.app-header .version { overflow:hidden; text-overflow:clip; }
+.launch-controls { display:grid; grid-template-columns:190px 66px 28px 28px 78px; gap:4px; align-items:center; flex:none; min-width:0; }
+.launch-controls select { grid-column:1; grid-row:1; width:100%; min-width:0; margin:0; padding:4px 7px; font-size:12px; text-overflow:ellipsis; }
+.launch-controls button { grid-row:1; width:100%; min-width:0; padding:4px 0; font-size:12px; white-space:nowrap; }
+#launch-start { grid-column:2; }
+#launch-manage { grid-column:3; }
+#launch-stop { grid-column:4; }
+#launch-status { grid-column:5; grid-row:1; height:15px; line-height:15px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; }
+.metrics-shell { flex:1 1 0; min-width:0; container-type:inline-size; overflow:hidden; }
+/* Hide whole slots by available width, never by changing measurement values. */
+@container (width < 909px) { #metrics [data-key="tracker"] { display:none; } }
+@container (width < 811px) { #metrics [data-key="detector"] { display:none; } }
+@container (width < 713px) { #metrics [data-key="motion"] { display:none; } }
+@container (width < 618px) { #metrics [data-key="tokens"] { display:none; } }
+@container (width < 523px) { #metrics [data-key="analysis"] { display:none; } }
+@container (width < 427px) { #metrics [data-key="yoloe"] { display:none; } }
+@container (width < 324px) { #metrics [data-key="fps"] { display:none; } }
+@container (width < 254px) { #metrics [data-key="vram"] { display:none; } }
+@container (width < 105px) { #metrics [data-key="ram"] { display:none; } }
+@media (max-width:1200px) { .app-header .version { max-width:58px; } }
+@media (max-width:850px) { .app-header { gap:6px; padding-inline:8px; } .launch-controls { grid-template-columns:150px 66px 28px 28px 78px; } }
+@media (max-width:650px) { .launch-controls { grid-template-columns:120px 66px 28px 28px; } #launch-status { display:none; } .app-header .version { display:none; } }
+@media (max-width:440px) { .app-header .brand-name { display:none; } .launch-controls { grid-template-columns:100px 66px 28px 28px; } }
+#launch-status[data-state="running"] {color:var(--green);}
+#launch-status[data-state="starting"],#launch-status[data-state="stopping"] {color:#ffab55;}
+#launch-status[data-state="error"],#launch-error {color:#ff8b80;}
+#launch-dialog {width:min(500px,95vw);}
+#launch-dialog small {display:block;margin:10px 0;}
+#launch-dialog button {margin:3px 0;}

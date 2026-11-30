@@ -1,4 +1,5 @@
 """Local camera and inference control service."""
+import asyncio
 import base64
 from collections import deque
 import numpy as np
@@ -25,6 +26,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from backend.grounding import parse_box
+from backend.visual_prompt import (MAX_CANDIDATES, MAX_TRACK_START_AGE, candidate_image,
+                                   normalized_box, parse_selection, selection_prompt)
 from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question, question_fallback
 from backend.models import MODELS, catalog
 from backend.detection import DetectionRequest, DetectorSchedule, validate_detections, counts
@@ -39,6 +42,9 @@ from backend.event_archive import EvidenceFrame, MotionEvidence
 from backend.dispatcher import CountStabilizer, EventDispatcher, EventType, VisualEvent
 from backend.event_rules import MotionRule, RuleCommand
 from backend.fusion import bounded_boxes, detection_evidence, frame_age, MAX_NEARBY_SECONDS
+from backend.scene_memory import SceneMemory
+from backend.startup import BUILTINS, LaunchController, LaunchOptions, ProfileStore, StartupPreference
+from backend.structured import SceneJob, report_text, structured_prompt, validate_report
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
@@ -116,6 +122,21 @@ class AttentionSettings(BaseModel):
     trajectory: bool = True
 
 
+class SavedProfile(BaseModel):
+    """Validated camera profile; settings and activation are separate."""
+
+    name: str = Field(min_length=1, max_length=80)
+    settings: Settings
+    options: LaunchOptions
+    attention: AttentionSettings = Field(default_factory=AttentionSettings)
+
+
+class ProfileSelection(BaseModel):
+    """Select a stored launch profile."""
+
+    profile_id: str
+
+
 class Lab:
     """Own camera, child process and serialized inference jobs."""
 
@@ -157,6 +178,7 @@ class Lab:
         self.detection = None
         self.detection_frame = None
         self.detection_revision = 0
+        self.scene_memory = SceneMemory()
         self.fusion_detection: dict[str, Any] | None = None
         self.fusion_motion_stamp = ""
         self.last_fusion: dict[str, Any] | None = None
@@ -190,10 +212,22 @@ class Lab:
         self.count_stabilizer = CountStabilizer()
         self.rule = MotionRule()
         self.rule_job = False
+        self.scene_rule_enabled = False
+        self.scene_rule_session = 0
+        self.scene_rule_cooldown = 15.0
+        self.scene_rule_next = 0.0
+        self.scene_job: SceneJob | None = None
+        self.last_structured: dict[str, Any] | None = None
+        self.last_scene_report: dict[str, Any] | None = None
+        self.model_revision = 0
+        for kind in (EventType.DETECTION_BASELINE, EventType.OBJECT_COUNT_CHANGED):
+            self.dispatcher.subscribe(kind, self.queue_scene_analysis)
         self.manual_detection: tuple[DetectionRequest, int] | None = None
         for kind in (EventType.MOTION_START, EventType.MOTION_END):
             self.dispatcher.subscribe(kind, self.consume_rule_event)
         self.worker: threading.Thread | None = None
+        self.launch = LaunchController()
+        self.profiles = ProfileStore()
 
     def append_event(self, event: dict[str, Any]) -> None:
         """Append to the bounded session journal under the state lock."""
@@ -211,6 +245,141 @@ class Lab:
     def consume_rule_event(self, event: VisualEvent) -> None:
         """Update the rule under the source lock without inference or I/O."""
         self.rule.consume(event, self.rule_clock())
+
+    def cancel_scene_analysis(self) -> None:
+        """Invalidate queued or in-flight automatic analysis, without freeing its engine slot."""
+        self.scene_rule_session += 1
+        self.scene_job = None
+        self.scene_rule_next = 0.0
+
+    def queue_scene_analysis(self, event: VisualEvent) -> None:
+        """Keep only the newest confirmed rule-owned detection; never run inference here."""
+        if (not self.scene_rule_enabled or not self.rule.running or not self.rule_job
+                or self.rule.schedule is None or event.source_epoch != self.orientation_epoch
+                or self.settings.model_id != 'qwen' or not self.process or self.process.poll() is not None
+                or self.detection_frame is None
+                or self.fusion_detection is None):
+            return
+        evidence = self.fusion_detection
+        if evidence['sequence'] != event.payload.get('frame_sequence'):
+            return
+        self.scene_job = SceneJob(event.source_epoch, self.scene_rule_session,
+                                  self.detection_frame, evidence['captured'], evidence['sequence'],
+                                  time.monotonic(), {**evidence, 'state': 'same_frame', 'age_seconds': 0})
+
+    def schedule_scene_analysis(self) -> None:
+        """Start at most one fresh automatic job using the existing language engine slot."""
+        job = self.scene_job
+        if job is None:
+            return
+        now = time.monotonic()
+        if (not self.scene_rule_enabled or self.rule.schedule is None
+                or job.epoch != self.orientation_epoch or job.session != self.scene_rule_session
+                or now - job.queued_at > 10 or self.settings.model_id != 'qwen'):
+            self.scene_job = None
+            return
+        if (self.busy or self.auto or (self.tracking and not (self.focus or {}).get('directed'))
+                or now < self.scene_rule_next):
+            return
+        self.scene_job = None
+        if not self.ready():
+            return
+        self.scene_rule_next = now + self.scene_rule_cooldown
+        self.busy = True
+        self.started = now
+        self.error = ''
+        self.last, self.last_time = job.frame, job.stamp
+        fusion = {'comparison': True, 'frame': {'captured': job.stamp, 'sequence': job.sequence,
+                  'source_epoch': job.epoch}, 'yoloe': job.detector,
+                  'motion': {'state': 'unavailable'}, 'tracking': {'state': 'unavailable'},
+                  'scene_memory': {'state': 'unavailable'}}
+        self.last_fusion = fusion
+        settings = self.settings.model_copy()
+        threading.Thread(target=self.structured_infer, args=(job.frame, job.stamp, settings,
+                         job.epoch, now, fusion, 'Событийный анализ', job.session, self.model_revision), daemon=True).start()
+
+    def structured_infer(self, frame: bytes, stamp: str, settings: Settings, epoch: int,
+                         submitted: float, fusion: dict[str, Any], text: str,
+                         session: int | None = None, model_revision: int | None = None) -> None:
+        """Produce validated observations from a frozen image, never from model-supplied detector counts."""
+        automatic = session is not None
+        if model_revision is None:
+            model_revision = self.model_revision
+        raw = ''
+        speed = None
+        finish = None
+        result = None
+        failure = None
+        try:
+            with self.lock:
+                if (epoch != self.orientation_epoch or model_revision != self.model_revision
+                        or (automatic and session != self.scene_rule_session)):
+                    return
+            totals = fusion['yoloe']['counts']
+            payload = {'messages': [{'role': 'system', 'content': structured_prompt(not automatic)},
+                       {'role': 'user', 'content': [image_part(frame), {'type': 'text', 'text':
+                        'Requested classes (JSON): ' + json.dumps(list(totals), ensure_ascii=False)}]}],
+                       'max_tokens': 512, 'temperature': 0.1, 'stream': True,
+                       'response_format': {'type': 'json_object'},
+                       'chat_template_kwargs': {'enable_thinking': False}}
+            with requests.post(f'{API}/v1/chat/completions', json=payload, timeout=(10, 180), stream=True) as response:
+                response.raise_for_status()
+                for line in response.iter_lines(chunk_size=128):
+                    if not line.startswith(b'data:'):
+                        continue
+                    data = line[5:].strip()
+                    if data == b'[DONE]':
+                        break
+                    packet = json.loads(data)
+                    if packet.get('error'):
+                        raise RuntimeError(str(packet['error']))
+                    if packet.get('timings'):
+                        speed = packet['timings'].get('predicted_per_second')
+                    for choice in packet.get('choices', []):
+                        raw += choice.get('delta', {}).get('content') or ''
+                        finish = choice.get('finish_reason') or finish
+                    if len(raw) > 12000 or repeated_suffix(raw):
+                        raise ValueError('Повторение или слишком длинный JSON')
+            if finish != 'stop':
+                raise ValueError(f'Незавершённый JSON: {finish}')
+            result = validate_report(raw, totals)
+        except Exception as exc:
+            LOG.warning('Structured analysis failed: %s', exc)
+            failure = str(exc)[:400]
+        finally:
+            with self.lock:
+                try:
+                    valid = (epoch == self.orientation_epoch and self.settings.model_id == 'qwen'
+                             and model_revision == self.model_revision and (not automatic or (self.scene_rule_enabled
+                             and self.rule.schedule is not None and session == self.scene_rule_session)))
+                    if valid:
+                        elapsed = round(time.monotonic() - submitted, 2)
+                        self.duration, self.tokens_per_second = elapsed, speed
+                        answer = report_text(result) if result is not None else 'Структурированный анализ не принят: ' + str(failure)
+                        record = {'captured': stamp, 'source_epoch': epoch,
+                                  'frame_sequence': fusion['frame']['sequence'], 'automatic': automatic,
+                                  'result': result, 'error': failure}
+                        self.last_structured = record
+                        if result is not None:
+                            self.last_scene_report = record
+                        event = {'captured': stamp, 'kind': 'structured' if automatic else 'question',
+                                 'question': text, 'answer': answer, 'model_id': 'qwen',
+                                 'seconds': elapsed, 'tokens_per_second': speed, 'structured': record}
+                        if automatic:
+                            event = self.publish_event(EventType.ANALYSIS_COMPLETED, event, epoch)
+                        else:
+                            self.append_event(event)
+                        if settings.save_observations and self.settings.save_observations:
+                            try:
+                                with closing(sqlite3.connect(DATA / 'observations.sqlite3')) as db, db:
+                                    db.execute('INSERT INTO events (captured,kind,question,answer,seconds,settings,frame) VALUES (?,?,?,?,?,?,?)',
+                                               (stamp, event['kind'], text, json.dumps(event, ensure_ascii=False) if automatic else answer,
+                                                elapsed, settings.model_dump_json(), frame if settings.save_frames and self.settings.save_frames else None))
+                            except sqlite3.Error:
+                                LOG.exception('Cannot save structured analysis')
+                finally:
+                    self.busy = False
+                    self.pending = None
 
     def rule_event(self, message: str, cycle: dict[str, Any] | None = None) -> None:
         """Publish a dispatcher transition and optionally persist its record."""
@@ -269,6 +438,8 @@ class Lab:
             return
         summary = self.stop_rule_sampling()
         self.rule.disarm()
+        self.scene_rule_enabled = False
+        self.cancel_scene_analysis()
         self.manual_detection = None
         self.rule_event(reason, summary)
 
@@ -277,6 +448,8 @@ class Lab:
         rule = self.rule
         same_source = rule.epoch == self.orientation_epoch and self.frame is not None
         return {'enabled': rule.schedule is not None, 'running': rule.running,
+                'analyze_changes': self.scene_rule_enabled, 'analysis_cooldown': self.scene_rule_cooldown,
+                'analysis_pending': self.scene_job is not None,
                 'moving': rule.moving, 'quiet_seconds': rule.quiet_seconds,
                 'queued': int(self.manual_detection is not None) + int(rule.running and not self.detector_busy and
                     self.frame_sequence != rule.last_sequence and time.monotonic() >= self.detector_next),
@@ -580,6 +753,9 @@ class Lab:
                 self.manual_detection = None
                 self.reset_motion()
                 playback.playing = False
+                if self.focus and self.focus.get('directed'):
+                    self.reset_tracking()
+                    self.focus = self.focus_frame = None
                 self.fps = 0
                 self.clear_detection()
                 return
@@ -723,7 +899,10 @@ class Lab:
                                 self.track_frame = None
                                 self.losses += 1
                                 self.retry_at = time.monotonic() + 2
-                                self.tracking_event(str(exc))
+                                if self.focus.get('directed'):
+                                    self.directed_tracking_lost()
+                                else:
+                                    self.tracking_event(str(exc))
                 if rectangle is not None:
                     x, y, w, h = map(int, rectangle)
                     with self.lock:
@@ -886,6 +1065,8 @@ class Lab:
     def model_off(self) -> None:
         with self.lock:
             self.auto = False
+            self.cancel_scene_analysis()
+            self.model_revision += 1
             self.reset_tracking()
             self.focus = None
             self.focus_frame = None
@@ -898,6 +1079,19 @@ class Lab:
                     process.kill()
                     process.wait()
             self.process = None
+
+    def scene_memory_status(self) -> dict[str, Any]:
+        """Attach the last validated language observation as a separate historical record."""
+        if not self.frame:
+            return {'state': 'unavailable'}
+        packet = self.scene_memory.snapshot(self.orientation_epoch, self.frame_time, limit=100)
+        record = self.last_scene_report
+        if record and record['source_epoch'] == self.orientation_epoch:
+            age = frame_age(self.frame_time, record['captured'])
+            if age is not None and age <= 60:
+                packet['last_language_observation'] = {**record, 'age_seconds': age,
+                                                       'state': 'historical' if age > 2 else 'recent'}
+        return packet
 
     def fusion_snapshot(self, stamp: str) -> dict[str, Any]:
         """Freeze evidence for the current clean frame while holding the source lock."""
@@ -923,7 +1117,78 @@ class Lab:
         return {'frame': {'captured': stamp, 'sequence': sequence, 'source_epoch': epoch,
                           'source': 'photo' if self.static_image else 'video' if self.video_file else 'camera'},
                 'coordinate_system': 'normalized xyxy, top-left origin, 0..1',
-                'yoloe': detection, 'motion': motion, 'tracking': tracking}
+                'yoloe': detection, 'motion': motion, 'tracking': tracking,
+                'scene_memory': self.scene_memory.snapshot(epoch, stamp)}
+
+    def submit_comparison(self, request: DetectionRequest) -> None:
+        """Reserve both engines and freeze one unmodified JPEG for comparison."""
+        with self.lock:
+            if (self.busy or self.detector_busy or self.manual_detection is not None
+                    or not self.frame or self.settings.model_id != 'qwen'
+                    or not self.ready() or not self.detector_ready()):
+                raise RuntimeError('Нужны готовые Qwen и YOLOE, кадр и свободные движки; повторите запрос')
+            settings = self.settings.model_copy(update={'prompt': model_prompt('qwen'),
+                                                        'sensor_fusion': True, 'thinking': False})
+            frame, stamp = self.frame, self.frame_time
+            epoch, track_epoch = self.orientation_epoch, self.track_epoch
+            fusion = self.fusion_snapshot(stamp)
+            # The controlled experiment uses only the captured image and its detector results.
+            for key in ('motion', 'tracking', 'scene_memory'):
+                fusion[key] = {'state': 'unavailable'}
+            fusion['comparison'] = True
+            fusion['yoloe'] = {'state': 'unavailable'}
+            self.busy = self.detector_busy = True
+            self.rule_job = False
+            self.started = time.monotonic()
+            self.error = ''
+            self.last, self.last_time, self.last_fusion = frame, stamp, None
+            text = 'Сравни визуальное наблюдение и YOLOE на одном кадре. Назови количество объектов по классам и расхождения. Не выдумывай причины.'
+            self.pending = {'captured': stamp, 'kind': 'question', 'question': text,
+                            'answer': 'YOLOE: анализ зафиксированного кадра…', 'reasoning': '',
+                            'seconds': 0, 'pending': True}
+            submitted = self.started
+            model_revision = self.model_revision
+        threading.Thread(target=self.compare_frame, args=(request, frame, stamp, settings, epoch,
+                         track_epoch, submitted, fusion, text, model_revision), daemon=True).start()
+
+    def compare_frame(self, request: DetectionRequest, frame: bytes, stamp: str,
+                      settings: Settings, epoch: int, track_epoch: int, submitted: float,
+                      fusion: dict[str, Any], text: str, model_revision: int) -> None:
+        """Run an isolated detector pass without changing live tracking or statistics."""
+        try:
+            response = requests.post(f'{DETECTOR_API}/detect', json={
+                'image': base64.b64encode(frame).decode(), 'request': request.model_dump()},
+                timeout=(10, 180))
+            packet = response.json()
+            if packet.get('error'):
+                raise RuntimeError(packet['error'])
+            response.raise_for_status()
+            items = validate_detections(packet['detections'], request)
+            fusion['yoloe'] = {'state': 'same_frame', 'captured': stamp, 'age_seconds': 0,
+                              'counts': counts(items, request.classes), 'threshold': request.confidence,
+                              'objects': bounded_boxes(items), 'boxes_omitted': max(0, len(items)-12)}
+            with self.lock:
+                if epoch != self.orientation_epoch or model_revision != self.model_revision or not self.ready():
+                    raise RuntimeError('Источник или модель изменились; сравнение отменено')
+                self.last_fusion = fusion
+        except Exception as exc:
+            LOG.exception('Same-frame comparison failed')
+            with self.lock:
+                self.error = str(exc)
+                try:
+                    if epoch == self.orientation_epoch and model_revision == self.model_revision:
+                        self.last_structured = {'captured': stamp, 'source_epoch': epoch,
+                                                'frame_sequence': fusion['frame']['sequence'],
+                                                'automatic': False, 'result': None, 'error': str(exc)[:400]}
+                        self.dialog_event(text, stamp, 'Сравнение не выполнено: ' + str(exc), submitted)
+                finally:
+                    self.busy = False
+                    self.pending = None
+            return
+        finally:
+            with self.lock:
+                self.detector_busy = False
+        self.structured_infer(frame, stamp, settings, epoch, submitted, fusion, text, model_revision=model_revision)
 
     def submit(self, text: str, kind: str, chat_text: str | None = None) -> None:
         with self.lock:
@@ -944,6 +1209,8 @@ class Lab:
             region = None
             reference = None
             if kind == 'refine':
+                if self.focus and self.focus.get('directed'):
+                    raise RuntimeError('Для выбранного кандидата выполните новый направленный поиск')
                 if self.tracking or not self.focus or not self.focus.get('box') or not self.focus_frame:
                     raise RuntimeError('Сначала найдите объект на снимке')
                 source = self.focus_frame
@@ -1007,7 +1274,7 @@ class Lab:
                 payload['messages'] = [{'role': 'user', 'content': content}]
             payload.update(repeat_penalty=settings.repeat_penalty,
                            repeat_last_n=settings.repeat_last_n)
-            if kind == 'question' and settings.model_id == 'qwen':
+            if kind == 'question' and settings.model_id == 'qwen' and not (fusion and fusion.get('comparison')):
                 with self.lock:
                     history = context_messages(self.events)
                     focus = dict(self.focus) if self.focus else None
@@ -1019,6 +1286,8 @@ class Lab:
                     'same_frame means the same captured image; nearby is from another frame; historical counts are not current. '
                     'Unavailable means unknown, not zero. Detection scores are not calibrated probabilities. '
                     'Tracking boxes are estimates, not additional objects; do not add the detector and tracker counts. '
+                    'Scene memory contains last-known spatial hypotheses, not identities or extra objects. '
+                    'Do not sum its objects with detector or tracker counts. Missing, stale and lost do not prove physical departure. '
                     'Motion is pixel change, not proof of an action. Report uncertainty or disagreement when relevant. '
                     'Do not claim a change in time without supporting observations.')
                 content.insert(-1, {'type': 'text', 'text': 'Sensor evidence for the current image (JSON):\n' +
@@ -1154,6 +1423,7 @@ class Lab:
     def clear_detection(self) -> None:
         """Invalidate the detector snapshot while holding the state lock."""
         self.count_stabilizer.reset()
+        self.scene_memory.reset()
         self.fusion_detection = None
         self.detection_revision += 1
         self.detection = self.detection_frame = None
@@ -1221,6 +1491,8 @@ class Lab:
                 self.detection_frame = frame
                 self.detector_duration = elapsed
                 if source_key is not None and source_key[0] == self.orientation_epoch and (not automatic or self.detector_auto is not None):
+                    self.scene_memory.observe((source_key[0], tuple(sorted(value.classes)), value.confidence),
+                                              source_key[1], stamp, items)
                     self.fusion_detection = {'epoch': source_key[0], 'sequence': source_key[1],
                                              'captured': stamp, 'counts': dict(totals),
                                              'threshold': value.confidence, 'objects': bounded_boxes(items),
@@ -1273,6 +1545,149 @@ class Lab:
                 if self.detector_auto:
                     self.detector_next = time.monotonic() + self.detector_auto.interval
 
+    def submit_visual_prompt(self, command: Command, text: str) -> None:
+        """Reserve both engines for a single-frame directed search."""
+        if (self.settings.model_id != 'qwen' or not self.ready() or not self.frame
+                or not self.detector_ready()):
+            raise RuntimeError('Нужны готовые Qwen, YOLOE и кадр')
+        if self.detector_busy or self.manual_detection is not None:
+            raise RuntimeError('YOLOE занят; повторите запрос')
+        track = command.action == 'select_track'
+        if track:
+            if self.static_image or (self.video_file is not None and not self.video_file.playing):
+                raise RuntimeError('Для сопровождения нужна камера или воспроизводимое видео')
+            if self.auto:
+                raise RuntimeError('Выключите периодический Analyze')
+            create_tracker()
+        schedule = self.detector_auto or self.rule.schedule
+        request = DetectionRequest(classes=[command.object_class],
+                                   confidence=schedule.request.confidence if schedule else 0.4)
+        prompt = selection_prompt()
+        self.reset_tracking()
+        frame, stamp = self.frame, self.frame_time
+        submitted = time.monotonic()
+        self.focus = {'target': command.target, 'captured': stamp, 'state': 'searching',
+                      'box': None, 'directed': True, 'object_class': command.object_class,
+                      'frame_sequence': self.frame_sequence, 'source_epoch': self.orientation_epoch,
+                      'threshold': request.confidence, 'candidate_count': None,
+                      'notify_loss': False, 'submitted': submitted}
+        self.focus_frame = frame
+        self.losses = self.retries = self.verifications = 0
+        self.started = submitted
+        self.last, self.last_time = frame, stamp
+        self.pending = {'captured': stamp, 'kind': 'question', 'question': text,
+                        'answer': 'Ищу кандидатов YOLOE…', 'seconds': 0, 'pending': True}
+        self.detector_busy = self.busy = True
+        self.rule_job = False
+        threading.Thread(target=self.visual_prompt_infer, args=(request, command.target, text,
+                         frame, stamp, self.orientation_epoch, self.track_epoch,
+                         self.model_revision, submitted, track, prompt), daemon=True).start()
+
+    def visual_prompt_infer(self, request: DetectionRequest, target: str, text: str,
+                            frame: bytes, stamp: str, epoch: int, track_epoch: int,
+                            model_revision: int, submitted: float, track: bool, prompt: str) -> None:
+        """Select a detector candidate and hand its original box to CSRT."""
+        def current() -> bool:
+            return (epoch == self.orientation_epoch and track_epoch == self.track_epoch
+                    and model_revision == self.model_revision and self.focus is not None
+                    and self.focus.get('directed', False))
+
+        state, chosen, items, failure = 'missing', None, [], None
+        try:
+            try:
+                response = requests.post(f'{DETECTOR_API}/detect', json={
+                    'image': base64.b64encode(frame).decode(), 'request': request.model_dump()}, timeout=(10, 180))
+                response.raise_for_status()
+                packet = response.json()
+                if packet.get('error'):
+                    raise RuntimeError(packet['error'])
+                items = validate_detections(packet['detections'], request)
+            finally:
+                with self.lock:
+                    self.detector_busy = False
+            with self.lock:
+                if not current():
+                    return
+                self.pending['answer'] = 'Qwen: выбираю объект среди кандидатов…'
+            if len(items) > MAX_CANDIDATES:
+                state = 'ambiguous'
+            elif items:
+                annotated = candidate_image(frame, items)
+                response = requests.post(f'{API}/v1/chat/completions', json={
+                    'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': [
+                        image_part(annotated), {'type': 'text', 'text': json.dumps({
+                            'target': target, 'candidates': [{'index': i, **item} for i, item in enumerate(items, 1)]
+                        }, ensure_ascii=False)}]}], 'max_tokens': 128, 'temperature': 0,
+                    'response_format': {'type': 'json_object'}, 'stream': False,
+                    'chat_template_kwargs': {'enable_thinking': False}}, timeout=(10, 90))
+                response.raise_for_status()
+                choice = response.json()['choices'][0]
+                if choice.get('finish_reason') != 'stop':
+                    raise ValueError('Незавершённый ответ выбора объекта')
+                result = parse_selection(choice['message']['content'], len(items))
+                state = result.state
+                if result.candidate is not None:
+                    chosen = items[result.candidate-1]
+        except Exception as exc:
+            LOG.warning('Directed visual search failed: %s', exc)
+            failure = str(exc)[:300]
+            state = 'error'
+        finally:
+            with self.lock:
+                try:
+                    if current():
+                        self.focus.update(candidate_count=len(items), state=state, error=failure)
+                        if chosen is not None and state == 'selected':
+                            box = normalized_box(chosen)
+                            self.focus.update(state='found', box=box, confidence=chosen['confidence'])
+                            answer = f'Выбран объект: {target} (YOLOE {chosen["confidence"]:.0%}).'
+                            if track:
+                                try:
+                                    self.start_directed_tracking()
+                                except RuntimeError as exc:
+                                    answer += ' Сопровождение не начато: ' + str(exc)
+                                else:
+                                    answer += ' Запрошено сопровождение; дождитесь подтверждения трекера.'
+                        elif state == 'ambiguous':
+                            answer = 'Несколько подходящих кандидатов. Уточните положение или внешний признак объекта.'
+                        elif state == 'missing':
+                            answer = 'Подходящий объект не найден. Это не доказывает его отсутствие.'
+                        else:
+                            answer = 'Поиск не выполнен: ' + str(failure)
+                        self.tracking_event('Направленный поиск: ' + answer)
+                        self.dialog_event(text, stamp, answer, submitted)
+                finally:
+                    self.busy = False
+                    self.pending = None
+
+    def start_directed_tracking(self) -> None:
+        """Use only the previously selected source box, never substitute another object."""
+        focus = self.focus
+        if (not focus or not focus.get('directed') or focus['state'] != 'found'
+                or not focus.get('box') or not self.focus_frame
+                or time.monotonic() - focus['submitted'] > MAX_TRACK_START_AGE
+                or self.static_image or self.auto or (self.video_file and not self.video_file.playing)):
+            raise RuntimeError('Нет свежего выбранного объекта для сопровождения; повторите поиск')
+        self.track_epoch += 1
+        self.track_frame = None
+        self.live_sample = None
+        self.trajectory.clear()
+        self.tracking = True
+        self.track_job = (self.focus_frame, focus['box'], focus['submitted'])
+        focus['state'] = 'initializing'
+
+    def directed_tracking_lost(self) -> None:
+        """Stop a directed task on loss rather than silently selecting a replacement."""
+        if self.focus and self.focus.get('directed'):
+            self.tracking = False
+            self.track_epoch += 1
+            self.track_job = None
+            self.track_frame = None
+            self.focus.update(state='lost', live_box=None)
+            prefix = 'Уведомление: ' if self.focus.get('notify_loss') else ''
+            self.tracking_event(prefix + 'Выбранный объект потерян; присутствие неизвестно. '
+                                'Для нового поиска нужна команда пользователя.')
+
     def submit_dialog(self, text: str) -> None:
         """Reserve inference slot for natural-language command selection."""
         if self.settings.model_id != 'qwen' or direct_question(text):
@@ -1321,6 +1736,8 @@ class Lab:
                     raise ValueError(f'Маршрутизация не завершена ({finish})')
                 answer, _ = split_reasoning(choice['message'].get('content') or '', '')
                 command = parse_command(answer)
+                if command.action in ('find', 'track'):
+                    raise ValueError('Для направленного поиска требуется класс YOLOE')
             except ValueError:
                 if not question_fallback(text):
                     raise
@@ -1372,6 +1789,20 @@ class Lab:
             self.busy = False
             self.submit(text, 'question', text)
             return None
+        if action in ('select_find', 'select_track'):
+            self.submit_visual_prompt(command, text)
+            return None
+        if action == 'follow_focus':
+            if self.tracking and self.focus and self.focus.get('directed'):
+                return 'Сопровождение выбранного объекта уже запущено.'
+            create_tracker()
+            self.start_directed_tracking()
+            return 'Запрошено сопровождение выбранного объекта.'
+        if action == 'notify_loss':
+            if not self.tracking or not self.focus or not self.focus.get('directed'):
+                return 'Сначала запустите сопровождение выбранного объекта.'
+            self.focus['notify_loss'] = True
+            return 'Сообщу в событиях, если трекер потеряет объект. Это не доказательство ухода из кадра.'
         if action in ('find', 'track', 'refine'):
             if action == 'track':
                 create_tracker()
@@ -1428,6 +1859,7 @@ class Lab:
                 if self.video_file is not None and not self.video_file.playing:
                     continue
                 if (self.tracking and self.focus and not self.busy and not self.auto
+                        and not self.focus.get('directed')
                         and self.focus['state'] in ('lost', 'missing', 'limit', 'invalid', 'error')
                         and time.monotonic() >= self.retry_at and self.frame):
                     try:
@@ -1437,6 +1869,7 @@ class Lab:
                     except RuntimeError:
                         self.retry_at = time.monotonic() + 3
                 if (self.tracking and self.focus and self.focus['state'] == 'tracking'
+                        and not self.focus.get('directed')
                         and self.attention.verify_interval and not self.busy
                         and time.monotonic() >= self.verify_at):
                     self.verify_at = time.monotonic() + self.attention.verify_interval
@@ -1444,6 +1877,7 @@ class Lab:
                         self.submit(self.focus['target'], 'verify')
                     except RuntimeError:
                         pass
+                self.schedule_scene_analysis()
                 if not self.auto or self.busy:
                     next_at = time.monotonic() + self.settings.interval
                     continue
@@ -1467,10 +1901,24 @@ lab = Lab()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.mutation_lock = asyncio.Lock()
     lab.setup()
+    lab.launch = LaunchController()
+    lab.profiles = ProfileStore()
+    lab.profiles.load(DATA / 'startup-profiles.json')
+    key = lab.profiles.startup_id()
+    if key:
+        try:
+            start_profile(ProfileSelection(profile_id=key))
+        except (HTTPException, ValueError, OSError) as exc:
+            LOG.exception('Cannot start saved profile')
+            with lab.launch.lock:
+                lab.launch.phase = 'error'
+                lab.launch.error = str(exc)
     try:
         yield
     finally:
+        lab.launch.finish()
         lab.shutdown.set()
         lab.camera_off()
         try:
@@ -1479,7 +1927,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.32', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.38', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -1490,7 +1938,17 @@ async def local_only(request: Request, call_next):
     origin = request.headers.get('origin')
     if origin and origin not in {'http://127.0.0.1:8090', 'http://localhost:8090'}:
         return Response(status_code=403)
-    return await call_next(request)
+    if request.method != 'POST':
+        return await call_next(request)
+    # Serialize mutation admission; the profile worker does not hold this lock.
+    if not hasattr(request.app.state, 'mutation_lock'):
+        request.app.state.mutation_lock = asyncio.Lock()
+    async with request.app.state.mutation_lock:
+        if (not request.url.path.startswith('/api/profiles/')
+                and lab.launch.packet()['phase'] in ('starting', 'stopping')):
+            return Response(content='{"detail":"Выполняется запуск или остановка профиля"}',
+                            status_code=409, media_type='application/json')
+        return await call_next(request)
 
 
 @app.get('/api/health')
@@ -1506,8 +1964,14 @@ def status() -> dict[str, Any]:
         gpu = subprocess.check_output(['nvidia-smi', '--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'], text=True, timeout=2).splitlines()[0]
     except (OSError, subprocess.SubprocessError, IndexError):
         gpu = '—'
+    cpu = psutil.cpu_percent(interval=None)
     with lab.lock:
-        return {'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
+        tracker_current = (lab.multi_tracking_enabled and lab.detector_auto is not None
+                           and lab.frame is not None and lab.multi_tracker.sequence == lab.frame_sequence)
+        tracking_diagnostics = {'state': 'recent' if tracker_current else 'unavailable',
+                                'sequence': lab.frame_sequence if tracker_current else None,
+                                'objects': lab.multi_tracker.packet() if tracker_current else []}
+        return {'startup': profile_status(), 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
 
 
 @app.post('/api/settings')
@@ -1555,6 +2019,8 @@ def settings(value: Settings) -> dict[str, bool]:
                 lab.static_image = False
             lab.frame = None
         if old.model_id != value.model_id:
+            lab.cancel_scene_analysis()
+            lab.model_revision += 1
             lab.tokens_per_second = None
             lab.duration = 0
             lab.focus = lab.focus_frame = None
@@ -1681,6 +2147,9 @@ def motion_rule(value: RuleCommand) -> dict[str, bool]:
             raise HTTPException(409, 'Остановите ручную автодетекцию и дождитесь запроса')
         lab.clear_detection()
         lab.rule.arm(value.schedule, lab.orientation_epoch, value.quiet_seconds, lab.motion.active)
+        lab.cancel_scene_analysis()
+        lab.scene_rule_enabled = value.analyze_changes
+        lab.scene_rule_cooldown = value.analysis_cooldown
         lab.rule_event('Motion → YOLOE: правило включено')
     return {'ok': True}
 
@@ -1733,6 +2202,16 @@ def detection_frame(r: int | None = None) -> Response:
         frame = lab.detection_frame if lab.detection and (r is None or lab.detection['revision'] == r) else None
     return Response(frame or b'', media_type='image/jpeg', status_code=200 if frame else 404,
                     headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/api/compare-frame')
+def compare_frame(value: DetectionRequest) -> dict[str, bool]:
+    """Compare Qwen and YOLOE on the same immutable source JPEG."""
+    try:
+        lab.submit_comparison(value)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {'ok': True}
 
 
 @app.post('/api/question')
@@ -1869,9 +2348,11 @@ def motion_evidence_frame(evidence_id: str, phase: str) -> Response:
 
 
 @app.get('/api/last')
-def last() -> Response:
+def last(captured: str | None = None) -> Response:
+    """Return the last model frame, optionally requiring its capture timestamp."""
     with lab.lock:
-        return Response(lab.last or b'', media_type='image/jpeg', status_code=200 if lab.last else 404, headers={'Cache-Control': 'no-store'})
+        frame = lab.last if captured is None or captured == lab.last_time else None
+        return Response(frame or b'', media_type='image/jpeg', status_code=200 if frame else 404, headers={'Cache-Control': 'no-store'})
 
 
 @app.post('/api/image')
@@ -2066,6 +2547,192 @@ def stream(file: str | None = None) -> StreamingResponse:
             await asyncio.sleep(1 / 60 if playback is not None else 1 / 30)
     return StreamingResponse(frames(), media_type='multipart/x-mixed-replace; boundary=frame',
                              headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+
+def profile_status() -> dict[str, Any]:
+    """Expose startup state and profile labels without private frame data."""
+    with lab.launch.lock:
+        return {**lab.launch.packet(), 'profiles': lab.profiles.names(),
+                'preference': lab.profiles.preference.model_dump(), 'last': lab.profiles.last}
+
+
+def resolve_profile(key: str) -> SavedProfile:
+    """Resolve built-in defaults against local camera and storage preferences."""
+    if key in BUILTINS:
+        value = lab.settings.model_copy(deep=True)
+        if key == 'autonomous':
+            generation = (GenerationProfile(**{k: getattr(value, k) for k in GenerationProfile.model_fields})
+                          if value.model_id == 'qwen' else value.generation_profiles.get('qwen', default_profile('qwen')))
+            value = value.model_copy(update={**generation.model_dump(), 'model_id': 'qwen',
+                                             'thinking': False, 'sensor_fusion': True})
+        options = LaunchOptions(language=key == 'autonomous', motion=key != 'camera',
+                                detector={'camera': 'off', 'detection': 'continuous', 'autonomous': 'event'}[key],
+                                analyze_changes=key == 'autonomous')
+        return SavedProfile(name=BUILTINS[key], settings=value, options=options, attention=lab.attention)
+    if key not in lab.profiles.profiles:
+        raise HTTPException(404, 'Профиль не найден')
+    return SavedProfile.model_validate(lab.profiles.profiles[key])
+
+
+def stop_profile_resources() -> None:
+    """Stop only resources owned by this Lab and wait for in-flight jobs to unwind."""
+    try:
+        lab.camera_off()
+    finally:
+        try:
+            lab.model_off()
+        finally:
+            lab.detector_off()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        with lab.lock:
+            if not (lab.busy or lab.detector_busy or (lab.camera_thread and lab.camera_thread.is_alive())):
+                return
+        time.sleep(0.1)
+    raise RuntimeError('Не удалось дождаться завершения камеры или запроса')
+
+
+def apply_profile(key: str, profile: SavedProfile) -> None:
+    """Apply a profile on the backend independently of browser presence."""
+    options = profile.options
+    stop_profile_resources()
+    lab.launch.check()
+    value = profile.settings.model_copy(deep=True)
+    value.prompt = model_prompt(value.model_id)
+    if value.model_id != 'qwen':
+        value.thinking = False
+    value.generation_profiles[value.model_id] = GenerationProfile(
+        **{k: getattr(value, k) for k in GenerationProfile.model_fields})
+    with lab.lock:
+        temp = DATA / 'settings.tmp'
+        temp.write_text(value.model_dump_json(indent=2))
+        temp.replace(DATA / 'settings.json')
+        lab.settings = value
+        lab.attention = profile.attention
+        lab.multi_tracking_enabled = options.tracking
+        lab.motion.settings = options.motion_settings
+    with lab.launch.lock:
+        lab.launch.applied = options.model_dump()
+        lab.launch.revision += 1
+    lab.camera_on()
+    def camera_ready() -> bool:
+        with lab.lock:
+            if lab.frame is not None and not lab.static_image and lab.video_file is None:
+                return True
+            if lab.camera_thread and not lab.camera_thread.is_alive():
+                raise RuntimeError(lab.error or 'Камера завершилась без кадра')
+            return False
+    lab.launch.wait(camera_ready, 15, 'Камера')
+    if options.language:
+        lab.launch.check()
+        lab.model_on()
+        def language_ready() -> bool:
+            if lab.process and lab.process.poll() is not None:
+                raise RuntimeError('Языковая модель завершилась; см. data/llama.log')
+            return lab.ready()
+        lab.launch.wait(language_ready, 90, 'Языковая модель')
+    if options.detector != 'off':
+        lab.launch.check()
+        lab.detector_on()
+        def detector_is_ready() -> bool:
+            if lab.detector_process and lab.detector_process.poll() is not None:
+                raise RuntimeError('YOLOE завершился; см. data/native-model.log')
+            return lab.detector_ready()
+        lab.launch.wait(detector_is_ready, 90, 'YOLOE')
+    lab.launch.check()
+    motion_control(MotionCommand(enabled=options.motion, **options.motion_settings.model_dump()))
+    if options.detector == 'continuous':
+        detector_auto(options.schedule)
+    elif options.detector == 'event':
+        motion_rule(RuleCommand(enabled=True, schedule=options.schedule, quiet_seconds=options.quiet_seconds,
+                                analyze_changes=options.analyze_changes, analysis_cooldown=options.analysis_cooldown))
+    if options.periodic:
+        control('auto-on')
+    lab.launch.check()
+    with lab.launch.lock:
+        lab.launch.check()
+        previous = lab.profiles.last
+        lab.profiles.last = key
+        try:
+            lab.profiles.save(DATA / 'startup-profiles.json')
+        except OSError:
+            lab.profiles.last = previous
+            raise
+
+
+def validate_profile(profile: SavedProfile) -> None:
+    """Validate cross-engine dependencies and the configured prompt before startup."""
+    if profile.options.analyze_changes and profile.settings.model_id != 'qwen':
+        raise HTTPException(422, 'Для событийного анализа нужна Qwen')
+    try:
+        model_prompt(profile.settings.model_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post('/api/profiles/start')
+def start_profile(value: ProfileSelection) -> dict[str, bool]:
+    """Start a camera profile asynchronously, with cancellation and rollback."""
+    with lab.lock, lab.launch.lock:
+        if lab.static_image or lab.video_file is not None:
+            raise HTTPException(409, 'Закройте файл перед запуском профиля Live Cam')
+        profile = resolve_profile(value.profile_id)
+        validate_profile(profile)
+        try:
+            lab.launch.start(value.profile_id, lambda: apply_profile(value.profile_id, profile), stop_profile_resources)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return {'ok': True}
+
+
+@app.post('/api/profiles/stop')
+def stop_profile() -> dict[str, bool]:
+    """Stop observation and unload both owned engines without stopping the API."""
+    lab.launch.stop(stop_profile_resources)
+    return {'ok': True}
+
+
+@app.post('/api/profiles/save')
+def save_profile(value: SavedProfile) -> dict[str, str]:
+    """Save a user-named camera profile without starting it."""
+    validate_profile(value)
+    with lab.launch.lock:
+        if lab.launch.phase in ('starting', 'stopping'):
+            raise HTTPException(409, 'Дождитесь завершения операции')
+        key = lab.profiles.add(value.model_dump())
+        lab.profiles.save(DATA / 'startup-profiles.json')
+    return {'profile_id': key}
+
+
+@app.post('/api/profiles/delete')
+def delete_profile(value: ProfileSelection) -> dict[str, bool]:
+    """Delete a custom profile; disable an affected startup preference."""
+    with lab.launch.lock:
+        key = value.profile_id
+        if lab.launch.phase in ('starting', 'stopping') or lab.launch.active == key:
+            raise HTTPException(409, 'Сначала остановите профиль')
+        if key not in lab.profiles.profiles:
+            raise HTTPException(404, 'Пользовательский профиль не найден')
+        if lab.profiles.startup_id() == key:
+            lab.profiles.preference = StartupPreference()
+        if lab.profiles.last == key:
+            lab.profiles.last = None
+        del lab.profiles.profiles[key]
+        lab.profiles.save(DATA / 'startup-profiles.json')
+    return {'ok': True}
+
+
+@app.post('/api/profiles/preference')
+def startup_preference(value: StartupPreference) -> dict[str, bool]:
+    """Persist an explicit startup policy; do not launch anything now."""
+    with lab.launch.lock:
+        if lab.launch.phase in ('starting', 'stopping'):
+            raise HTTPException(409, 'Дождитесь завершения операции')
+        if value.mode == 'fixed' and value.profile_id not in lab.profiles.names():
+            raise HTTPException(404, 'Профиль не найден')
+        lab.profiles.preference = value
+        lab.profiles.save(DATA / 'startup-profiles.json')
+    return {'ok': True}
 
 
 app.mount('/', StaticFiles(directory=ROOT / 'frontend', html=True), name='frontend')

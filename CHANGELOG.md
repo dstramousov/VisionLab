@@ -190,3 +190,39 @@
 - Add opt-in Qwen Sensor Fusion with timestamped detector, motion and tracking evidence frozen at request submission. Distinguish missing, nearby and historical evidence; omit stale boxes.
 - Show the last request evidence in Debug. No new detector calls or automatic model loading.
 - Update README and three-step roadmap.
+
+## v0.0.33
+
+- Short-term scene memory and timestamped spatial hypotheses; no biometric identity or persistent object database.
+- Controlled same-JPEG Qwen/YOLOE comparison and Debug inspection.
+- Preserve existing detection, tracking and event rules.
+
+## 0.0.34
+- Strict independent visual count reports, dedicated prompt files and deterministic discrepancy calculation.
+- Optional automatic Qwen analysis of the same detector frame on confirmed count baseline/change, bounded to one pending job with cooldown.
+- Store accepted scene reports separately from spatial object hypotheses; retain automatic reports in the event archive.
+- Move comparison to Debug, move periodic Analyze settings to dispatcher and remove the redundant snapshot control and prompt path from the model panel.
+
+## 0.0.35
+
+- Rebuild Debug as a five-tab diagnostic workspace with tables, JSON, copy, freeze and export.
+- Move dispatcher telemetry and periodic analysis controls out of the main workspace.
+- Expose non-blocking CPU telemetry, current tracking hypotheses and timestamp-checked last frames.
+- Preserve perception algorithms, event rules and model settings.
+
+## 0.0.36
+
+- Added backend-owned camera startup profiles, cancellable launch and stop, and explicit startup policy.
+- Added three built-in profiles and locally saved user configurations; manual controls remain available.
+
+## 0.0.37
+
+- Fix the header to one row with reserved profile controls and metric slots.
+- Hide secondary telemetry according to available width; full values remain in Debug.
+
+## v0.0.38
+
+- Natural-language directed search using isolated YOLOE candidates and validated Qwen selection.
+- Follow a fresh selected box; report loss without automatic substitution.
+- Expose directed focus diagnostics and preserve existing manual controls.
+- Bound displayed diagnostic precision without changing JSON.

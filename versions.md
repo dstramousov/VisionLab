@@ -196,3 +196,39 @@ Initial control and observation panel.
 - Add opt-in Qwen Sensor Fusion with timestamped detector, motion and tracking evidence frozen at request submission. Distinguish missing, nearby and historical evidence; omit stale boxes.
 - Show the last request evidence in Debug. No new detector calls or automatic model loading.
 - Update README and three-step roadmap.
+
+## v0.0.32 -> v0.0.33
+
+- Add bounded short-term spatial object hypotheses from accepted YOLOE measurements; distinguish missing, stale and lost without claiming physical departure.
+- Include scene memory in opt-in Sensor Fusion and expose it in Debug. Preserve hypotheses during Auto idle; reset on detector/source invalidation.
+- Add isolated same-frame YOLOE/Qwen comparison with explicit user action and no chat history; keep live capture and detector scheduling independent.
+- Update README and three-step roadmap.
+
+## v0.0.33 -> v0.0.34
+
+- Separate structured scene reports from dialogue; compute independent Qwen/YOLOE count discrepancies in Python.
+- Add opt-in event-driven Qwen requests, coalescing, expiration and cooldown; retain validated reports as historical observations.
+- Move comparison to Debug and periodic analysis settings to the dispatcher; remove duplicate snapshot and prompt-path controls.
+
+## v0.0.34 -> v0.0.35
+
+- Rebuild Debug as a five-tab diagnostic workspace with tables, JSON, copy, freeze and export.
+- Move dispatcher telemetry and periodic analysis controls out of the main workspace.
+- Expose non-blocking CPU telemetry, current tracking hypotheses and timestamp-checked last frames.
+- Preserve perception algorithms, event rules and model settings.
+
+## v0.0.35 -> v0.0.36
+
+- Startup Profiles: запуск и остановка подсистем одной кнопкой.
+- Локальные пользовательские профили и добровольный автозапуск backend.
+
+## v0.0.36 -> v0.0.37
+
+- Стабильная однострочная шапка: профиль, Start/Stop, телеметрия и Debug не смещаются при изменении состояния.
+
+## v0.0.37 -> v0.0.38
+
+- Natural-language directed search using isolated YOLOE candidates and validated Qwen selection.
+- Follow a fresh selected box; report loss without automatic substitution.
+- Expose directed focus diagnostics and preserve existing manual controls.
+- Bound displayed diagnostic precision without changing JSON.

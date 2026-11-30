@@ -90,7 +90,7 @@ def archive_page(path: Path, before: int | None, limit: int) -> dict[str, Any]:
     for row_id, captured, kind, question, answer, seconds, settings in rows[:limit]:
         item = {'archive_id': row_id, 'captured': captured, 'kind': kind,
                 'question': question, 'answer': answer, 'seconds': round(seconds or 0, 2)}
-        if kind in ('motion', 'detection', 'dispatcher'):
+        if kind in ('motion', 'detection', 'dispatcher', 'structured'):
             try:
                 payload = json.loads(answer)
                 if isinstance(payload, dict):

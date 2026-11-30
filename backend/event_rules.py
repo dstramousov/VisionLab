@@ -14,6 +14,8 @@ class RuleCommand(BaseModel):
     enabled: bool
     schedule: DetectorSchedule | None = None
     quiet_seconds: float = Field(default=5.0, ge=0.2, le=60)
+    analyze_changes: bool = False
+    analysis_cooldown: float = Field(default=15.0, ge=5, le=120)
 
 
 @dataclass

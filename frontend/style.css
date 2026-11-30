@@ -217,3 +217,23 @@ header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
 /* Dialogue readiness is independent of the selected accordion panel. */
 #chat-title { color:var(--muted); }
 #chat-title[data-state="ready"] { color:var(--green); }
+
+/* Event journal and archived evidence remain independent of the live viewport. */
+#events-toggle { flex: 1; min-width: 0; width: auto; }
+.event-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; margin-left: auto; background: var(--muted); }
+.event-dot[data-state="unread"] { background: var(--green); }
+.event-source { color: #f0a44d; font-weight: 650; }
+#events { overflow-anchor: none; }
+.event-evidence-button { margin-top: 5px; padding: 4px 8px; font-size: 12px; }
+#events-clear:not(:disabled):hover { background: #64373c; }
+.event-modal { width: min(860px, 92vw); max-width: none; max-height: 90vh; overflow: auto; padding: 14px; }
+.event-modal-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.event-modal-header button { padding: 3px 10px; }
+.archive-items { max-height: 66vh; overflow: auto; }
+.evidence-phases { display: flex; gap: 6px; margin-bottom: 8px; }
+.evidence-view { display: grid; place-items: center; }
+.evidence-image { position: relative; width: min(100%, 72vh); max-width: 100%; }
+.evidence-image img, .evidence-image svg { position: absolute; width: 100%; height: 100%; inset: 0; }
+.evidence-image svg { pointer-events: none; }
+.evidence-image rect { fill: none; stroke: #f0a44d; stroke-width: 2; stroke-dasharray: 5 4; vector-effect: non-scaling-stroke; }
+.event-modal [hidden] { display: none !important; }

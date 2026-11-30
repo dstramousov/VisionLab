@@ -16,11 +16,11 @@ function loadSettings(s) {
   $('camera').replaceChildren(...[...new Set([s.settings.camera,...s.devices])].map(v=>new Option(v,v)));
   $('camera').value=s.settings.camera; $('resolution').value=`${s.settings.width}x${s.settings.height}`;
   for(const k of ['fps','interval','prompt','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
-  for(const k of ['save_observations','save_frames','changes_only','mirror','vertical_flip']) $(k).checked=s.settings[k];
+  for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','mirror','vertical_flip']) $(k).checked=s.settings[k];
 }
 async function save() {
   const [width,height]=$('resolution').value.split('x').map(Number);
-  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),prompt:$('prompt').value,save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
+  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),prompt:$('prompt').value,save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
 }
 // Panel preference is browser-local; neither switch changes the backend session.
 const panelStorageKey = 'visionlab.right-panel';
@@ -31,9 +31,10 @@ let expandedChatScroll = null;
 
 function updateUnreadBadge() {
   const badge = $('observations-unread');
-  badge.hidden = unreadObservations === 0;
-  badge.textContent = unreadObservations > 99 ? '99+' : String(unreadObservations);
-  badge.setAttribute('aria-label', `Новых событий: ${unreadObservations}`);
+  badge.dataset.state = unreadObservations ? 'unread' : 'read';
+  const label = unreadObservations ? `Новых событий: ${unreadObservations}` : 'Все события просмотрены';
+  badge.title = label;
+  badge.setAttribute('aria-label', label);
 }
 
 function selectPanel(panel, persist = true) {
@@ -52,7 +53,7 @@ function selectPanel(panel, persist = true) {
   $('chat-toggle').setAttribute('aria-expanded', String(panel === 'chat'));
   $('events').hidden = panel !== 'events';
   if (panel === 'events') {
-    unreadObservations = 0;
+    if (!document.hidden) unreadObservations = 0;
     $('events').scrollTop = $('events').scrollHeight;
     if (changed) chat.scrollTop = chat.scrollHeight;
   } else if (changed && expandedChatScroll) {
@@ -179,7 +180,7 @@ function countObservations(events) {
     current.set(key, (current.get(key) || 0) + 1);
   }
   if (current.size === 0) unreadObservations = 0;
-  if (previousObservations !== null && expandedPanel !== 'events') {
+  if (previousObservations !== null && (expandedPanel !== 'events' || document.hidden)) {
     for (const [key, count] of current) {
       unreadObservations += Math.max(0, count - (previousObservations.get(key) || 0));
     }
@@ -230,8 +231,139 @@ $('chat-clear').onclick = async () => {
   } catch (e) { $('error').textContent = e.message; }
   finally { clearingDialogue = false; updateChatTools(); await refresh(); }
 };
+let journalEvents = [], clearingJournal = false;
+let archiveCursor = null, archiveLoading = false, evidenceRequest = 0;
+
+function eventSource(event) {
+  if (event.kind === 'motion') return 'Motion';
+  if (event.kind === 'detection') return 'YOLOE';
+  if (event.kind === 'tracking') return 'Tracking';
+  if (event.model_id) return ({qwen:'Qwen', smol500:'SmolVLM2 500M', smol22:'SmolVLM2 2.2B'})[event.model_id] || event.model_id;
+  return ['auto','snapshot','focus','track','refine'].includes(event.kind) ? 'Модель' : 'System';
+}
+function eventMessage(event) {
+  const answer = event.answer || (event.pending ? 'Анализируется…' : '');
+  const prefix = eventSource(event) + ':';
+  return answer.startsWith(prefix) ? answer.slice(prefix.length).trimStart() : answer;
+}
+function eventCard(event, key, opened = new Set()) {
+  const card = document.createElement('article');
+  card.className = 'entry';
+  card.append(eventStamp(event));
+  appendReasoning(card, event, key, opened);
+  const body = document.createElement('div');
+  const source = document.createElement('span');
+  source.className = 'event-source';
+  source.textContent = eventSource(event) + ': ';
+  body.append(source, document.createTextNode(eventMessage(event)));
+  card.append(body);
+  if (event.motion_duration != null) {
+    const duration = document.createElement('small');
+    duration.textContent = `Длительность: ${event.motion_duration} сек.`;
+    card.append(duration);
+  }
+  if (event.evidence_id) {
+    const view = document.createElement('button');
+    view.type = 'button'; view.className = 'event-evidence-button';
+    view.textContent = 'Кадры события';
+    view.onclick = () => openEvidence(event.evidence_id);
+    card.append(view);
+  }
+  return card;
+}
+function updateJournalTools() {
+  $('events-copy').disabled = !journalEvents.length;
+  $('events-clear').disabled = clearingJournal || !journalEvents.some(e => !e.pending);
+}
+$('events-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(journalEvents.map(e => `${e.captured} · ${eventSource(e)}: ${eventMessage(e)}${e.motion_duration == null ? '' : ` · ${e.motion_duration} сек.`}`).join('\n'));
+    $('error').textContent = 'Журнал скопирован';
+  } catch (_) { $('error').textContent = 'Не удалось скопировать журнал'; }
+};
+$('events-clear').onclick = async () => {
+  if (clearingJournal) return;
+  clearingJournal = true; dialogueRevision++; updateJournalTools();
+  try {
+    await api('events/clear', {});
+    dialogueRevision++;
+    unreadObservations = 0;
+    renderEvents(JSON.parse(previousEvents || '[]').filter(e => e.kind === 'question' || e.pending), true);
+    updateUnreadBadge();
+  } catch (e) { $('error').textContent = e.message; }
+  finally { clearingJournal = false; updateJournalTools(); await refresh(); }
+};
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && expandedPanel === 'events') {
+    $('events').scrollTop = $('events').scrollHeight;
+    unreadObservations = 0; updateUnreadBadge();
+  }
+});
+async function loadArchive(reset = false) {
+  if (archiveLoading) return;
+  archiveLoading = true; $('archive-more').disabled = true;
+  if (reset) { archiveCursor = null; $('archive-items').replaceChildren(); }
+  try {
+    const result = await api('events/archive?limit=50' + (archiveCursor == null ? '' : '&before=' + archiveCursor));
+    $('archive-items').append(...result.items.map(e => eventCard(e, String(e.archive_id))));
+    if (reset && !result.items.length) $('archive-items').textContent = 'Архив пуст';
+    archiveCursor = result.next_before;
+    $('archive-more').hidden = archiveCursor == null;
+  } catch (e) { $('archive-items').append(document.createTextNode(e.message)); }
+  finally { archiveLoading = false; $('archive-more').disabled = false; }
+}
+$('events-archive').onclick = () => { $('event-archive-dialog').showModal(); loadArchive(true); };
+$('archive-close').onclick = () => $('event-archive-dialog').close();
+$('archive-more').onclick = () => loadArchive();
+$('evidence-close').onclick = () => $('event-evidence-dialog').close();
+$('event-evidence-dialog').addEventListener('close', () => { evidenceRequest++; $('evidence-image').removeAttribute('src'); });
+$('evidence-boxes').onchange = () => { $('evidence-overlay').style.visibility = $('evidence-boxes').checked ? 'visible' : 'hidden'; };
+async function openEvidence(id) {
+  const request = ++evidenceRequest;
+  const dialog = $('event-evidence-dialog');
+  $('evidence-view').hidden = true; $('evidence-phases').replaceChildren();
+  $('evidence-meta').textContent = ''; $('evidence-status').textContent = 'Загрузка…';
+  if (!dialog.open) dialog.showModal();
+  try {
+    const evidence = await api('events/motion/' + encodeURIComponent(id));
+    if (request !== evidenceRequest) return;
+    const labels = {start:'Начало', peak:'Максимум', end:'Окончание'};
+    const states = {active:'Начало записано; окончание не сохранено', complete:'Движение завершено', interrupted:'Наблюдение прервано'};
+    $('evidence-status').textContent = (states[evidence.state] || evidence.state) + (evidence.duration == null ? '' : ` · ${evidence.duration} сек.`);
+    function showPhase(phase) {
+      const frame = evidence.frames[phase];
+      $('evidence-view').hidden = false;
+      const wrapper = $('evidence-image').parentElement;
+      wrapper.style.aspectRatio = `${frame.size[0]} / ${frame.size[1]}`;
+      const image = $('evidence-image'), svg = $('evidence-overlay');
+      const url = `/api/events/motion/${encodeURIComponent(id)}/${phase}`;
+      image.removeAttribute('src'); svg.style.display = 'none';
+      image.onload = () => { if (image.getAttribute('src') === url) svg.style.display = ''; };
+      image.onerror = () => { if (image.getAttribute('src') === url) $('evidence-meta').textContent = 'Не удалось загрузить кадр'; };
+      svg.replaceChildren();
+      for (const box of frame.boxes) {
+        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        for (const [key, value] of Object.entries({x:box[0]*1000,y:box[1]*1000,width:(box[2]-box[0])*1000,height:(box[3]-box[1])*1000})) rect.setAttribute(key,value);
+        svg.append(rect);
+      }
+      $('evidence-meta').textContent = `${frame.captured} · изменение ${frame.intensity}% · областей: ${frame.boxes.length}` + (frame.video_position == null ? '' : ` · видео ${frame.video_position.toFixed(2)} сек.`);
+      for (const button of $('evidence-phases').children) button.classList.toggle('active', button.dataset.phase === phase);
+      image.src = url;
+    }
+    for (const phase of ['start','peak','end']) {
+      if (!evidence.frames[phase]) continue;
+      const button = document.createElement('button'); button.type = 'button';
+      button.dataset.phase = phase; button.textContent = labels[phase];
+      button.onclick = () => showPhase(phase); $('evidence-phases').append(button);
+    }
+    showPhase(evidence.frames.peak ? 'peak' : 'start');
+  } catch (e) { if (request === evidenceRequest) $('evidence-status').textContent = e.message; }
+}
+
 function renderEvents(events, force = false) {
-  if (clearingDialogue && !force) return;
+  if ((clearingDialogue || clearingJournal) && !force) return;
+  journalEvents = events.filter(e => e.kind !== 'question');
+  updateJournalTools();
   dialogueEvents = events.filter(e => e.kind === 'question');
   updateChatTools();
   const key = JSON.stringify(events);
@@ -260,16 +392,12 @@ function renderEvents(events, force = false) {
         appendReasoning(answer, e, reasoningKey, opened);
         card.append(question, answer);
       } else {
-        card.append(eventStamp(e));
-        appendReasoning(card, e, reasoningKey, opened);
-        const answer = document.createElement('div');
-        answer.textContent = e.answer || (e.pending ? 'Анализируется…' : '');
-        card.append(answer);
+        return eventCard(e, reasoningKey, opened);
       }
       return card;
     });
     pane.replaceChildren(...entries);
-    pane.scrollTop = follow ? pane.scrollHeight : oldScroll;
+    pane.scrollTop = id === 'events' || follow ? pane.scrollHeight : oldScroll;
   }
 }
 let focusKey = '', showFocus = false, viewRevision = 0;
@@ -416,7 +544,6 @@ async function refresh() {
     renderPlayer(s.video_file);
     dialogueBusy = s.busy;
     updateChatTools();
-    $('observations-live').hidden = !s.auto;
     $('auto').disabled=!s.auto&&(!(s.camera||s.video_file?.playing)||!s.model||s.tracking); $('snapshot').disabled=!s.source_ready||!s.model||s.busy;
     $('question').querySelector('button').disabled=!s.source_ready||!s.model||s.busy;
     $('live').textContent=s.video_file?(s.video_file.playing?'PLAY':'ПАУЗА'):s.static_image?'ФОТО':s.camera?'LIVE':'OFF';$('placeholder').hidden=s.source_ready;
@@ -448,7 +575,6 @@ async function refresh() {
     $('detect-view').disabled=!s.detection&&!continuous;
     $('detect-view').textContent=continuous?(showDetection?'Без рамок':'Рамки LIVE'):(showDetection?(media?'Воспроизведение':'Живое видео'):'Кадр детекции');
     $('detect-result').textContent=s.detection?Object.entries(s.detection.counts).map(([label,n])=>`${label}: ${n}`).join(' · ')+` | ${s.detection.seconds} сек. · ${s.detection.device}`+(s.detection.video_position==null?'':` · кадр ${s.detection.video_frame+1} · ${formatTime(s.detection.video_position,true)}`)+(s.detector_busy?' · обновление…':''):s.detector_busy?'Детекция…':(s.detector_error||'');
-    $('observations-live').hidden=!(s.auto||s.detector_auto||s.motion?.enabled)||(!!media&&!media.playing);
     if(s.last_time&&s.last_time!==lastStamp){lastStamp=s.last_time;$('last').src='/api/last?t='+Date.now();$('stamp').textContent=s.last_time;$('last-placeholder').hidden=true;}
     $('status').textContent=`Источник: ${media?'видеофайл':s.static_image?'фото':s.camera?'камера':'выключен'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nYOLOE: ${s.detector_ready?'готов':s.detector_active?'загрузка…':'выключен'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
     renderQuickControls(s);

@@ -153,3 +153,10 @@ Initial control and observation panel.
 - Set default desktop column proportions to 21 / 57 / 22; retain custom splitter widths.
 - Rename the observation panel to Events and indicate language-model readiness in the dialogue title.
 - Preserve source switching, camera settings and inference behavior.
+
+## v0.0.25 -> v0.0.26
+
+- Color event sources, follow the newest entry and replace LIVE with an unread indicator.
+- Add non-destructive session journal clearing, copying and paginated SQLite archive browsing.
+- Optional local motion start, peak and end JPEG evidence with source-clock duration and separate region overlays.
+- Default motion evidence recording to off; preserve existing settings and models.

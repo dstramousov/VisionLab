@@ -220,7 +220,7 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(page.locator('#chat .entry:visible').count(), 2)
             self.assertTrue(page.locator('#text').is_visible())
             self.assertIsNone(page.locator('#text').get_attribute('placeholder'))
-            self.assertFalse(page.locator('#observations-unread').is_visible())
+            self.assertEqual(page.locator('#observations-unread').get_attribute('data-state'), 'read')
             page.locator('#text').fill('Draft')
             page.click('#events-toggle')
             self.assertTrue(page.locator('#events').is_visible())
@@ -233,13 +233,13 @@ class PanelTest(unittest.TestCase):
             # Streaming changes must not increment the completed-event badge.
             events.append({'captured': '4', 'kind': 'auto', 'answer': 'Partial', 'seconds': 1, 'pending': True})
             page.evaluate('renderEvents(' + json.dumps(events) + ')')
-            self.assertFalse(page.locator('#observations-unread').is_visible())
+            self.assertEqual(page.locator('#observations-unread').get_attribute('data-state'), 'read')
             events[-1].update(answer='Final observation', pending=False)
             page.evaluate('renderEvents(' + json.dumps(events) + ')')
-            self.assertEqual(page.locator('#observations-unread').inner_text(), '1')
+            self.assertEqual(page.locator('#observations-unread').get_attribute('data-state'), 'unread')
             self.assertFalse(page.locator('#events').is_visible())
             page.click('#events-toggle')
-            self.assertFalse(page.locator('#observations-unread').is_visible())
+            self.assertEqual(page.locator('#observations-unread').get_attribute('data-state'), 'read')
             self.assertEqual(page.evaluate("localStorage.getItem('visionlab.right-panel')"), 'events')
             page.evaluate("selectPanel('chat', false); initializePanels()")
             self.assertEqual(page.locator('#right-panels').get_attribute('data-expanded'), 'events')
@@ -603,4 +603,55 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(indicator.get_attribute('data-state'), 'offline')
             page.evaluate("async()=>{window.healthMode='online';await checkBackend()}")
             self.assertEqual(indicator.get_attribute('data-state'), 'online')
+            # Journal tools, source labels, unread state and evidence viewer.
+            page.set_viewport_size({'width': 1440, 'height': 900})
+            page.evaluate("""() => {
+                const original = window.fetch;
+                const frame = {captured:'stamp', size:[400,200], boxes:[[.1,.2,.4,.6]], intensity:12};
+                window.journalItem = {captured:'motion-last',kind:'motion',answer:'Motion: движение закончилось',
+                    motion_duration:2.4, evidence_id:'demo', seconds:0};
+                window.fetch = async (path, options) => {
+                    if(path.startsWith('/api/events/archive?')) return {ok:true,json:async()=>({items:[journalItem],next_before:null})};
+                    if(path==='/api/events/motion/demo') return {ok:true,json:async()=>({state:'complete',duration:2.4,frames:{start:frame,peak:frame,end:{...frame,boxes:[]}}})};
+                    if(path==='/api/events/clear') {
+                        for(let i=testEvents.length-1;i>=0;i--)if(testEvents[i].kind!=='question')testEvents.splice(i,1);
+                        return {ok:true,json:async()=>({ok:true})};
+                    }
+                    return original(path,options);
+                };
+                selectPanel('chat');
+                testEvents.push({captured:'keep-dialogue',kind:'question',question:'keep',answer:'keep answer',seconds:1});
+                testEvents.push(...Array.from({length:25},(_,i)=>({captured:'motion-'+i,kind:'motion',answer:'Motion: движение',seconds:0})),journalItem);
+                renderEvents(testEvents);
+            }""")
+            dot = page.locator('#observations-unread')
+            self.assertEqual(dot.get_attribute('data-state'), 'unread')
+            self.assertEqual(page.locator('#observations-live').count(), 0)
+            page.click('#events-toggle')
+            self.assertEqual(dot.get_attribute('data-state'), 'read')
+            self.assertEqual(page.locator('#events .event-source').last.inner_text().strip(), 'Motion:')
+            self.assertEqual(page.locator('#events .event-source').last.evaluate('el=>getComputedStyle(el).color'), 'rgb(240, 164, 77)')
+            page.evaluate("""() => {
+                $('events').scrollTop=0;
+                testEvents.push({captured:'new-motion',kind:'motion',answer:'Motion: новое',seconds:0});
+                renderEvents(testEvents);
+            }""")
+            self.assertLess(page.locator('#events').evaluate('el=>el.scrollHeight-el.clientHeight-el.scrollTop'), 4)
+            page.click('#events-copy')
+            self.assertIn('Motion: новое', page.evaluate('window.copiedText'))
+            page.locator('#events .event-evidence-button').last.click()
+            page.locator('#evidence-phases button').last.wait_for()
+            self.assertEqual(page.locator('#evidence-phases button').count(), 3)
+            self.assertEqual(page.locator('#evidence-overlay rect').count(), 1)
+            page.locator('#evidence-phases [data-phase=end]').click()
+            self.assertEqual(page.locator('#evidence-overlay rect').count(), 0)
+            self.assertTrue(page.locator('#evidence-image').get_attribute('src').endswith('/end'))
+            page.click('#evidence-close')
+            page.click('#events-clear')
+            page.wait_for_function("document.querySelectorAll('#events .entry').length===0")
+            self.assertGreater(page.locator('#chat .entry').count(), 0)
+            page.click('#events-archive')
+            page.locator('#archive-items .event-evidence-button').wait_for()
+            self.assertIn('Motion:', page.locator('#archive-items').inner_text())
+            page.click('#archive-close')
             browser.close()

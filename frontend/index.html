@@ -1,5 +1,5 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vision Lab</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%2712%27 fill=%27%2329c774%27/%3E%3C/svg%3E"><link rel="stylesheet" href="style.css?v=0.0.27"></head><body>
-<header><div class="brand"><strong><span id="backend-health" role="img" data-state="offline" title="Backend: нет связи" aria-label="Backend: нет связи"></span> Vision Lab</strong><span class="version">v0.0.27 · LLMLab Research</span></div><div id="metrics" aria-label="Телеметрия">Подключение…</div></header>
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vision Lab</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%2712%27 fill=%27%2329c774%27/%3E%3C/svg%3E"><link rel="stylesheet" href="style.css?v=0.0.28"></head><body>
+<header><div class="brand"><strong><span id="backend-health" role="img" data-state="offline" title="Backend: нет связи" aria-label="Backend: нет связи"></span> Vision Lab</strong><span class="version">v0.0.28 · LLMLab Research</span></div><div id="metrics" aria-label="Телеметрия">Подключение…</div><button type="button" id="debug-open" title="Диагностика" aria-label="Открыть диагностику">Debug</button></header>
 <main><aside id="settings-panels" class="settings-panels" aria-label="Настройки">
 <section class="settings-panel">
   <h2><button type="button" class="panel-toggle" id="settings-source-toggle" aria-expanded="true" aria-controls="settings-source"><span class="panel-arrow" aria-hidden="true"></span><span>Источник изображения</span><span id="source-indicator" class="settings-indicator" data-state="off">—</span></button></h2>
@@ -39,10 +39,6 @@
   <h2><button type="button" class="panel-toggle" id="settings-storage-toggle" aria-expanded="false" aria-controls="settings-storage"><span class="panel-arrow" aria-hidden="true"></span><span>Хранение данных</span></button></h2>
   <div id="settings-storage" class="settings-content" hidden><label><input id="save_observations" type="checkbox" checked> Сохранять наблюдения</label><label><input id="save_frames" type="checkbox"> Сохранять кадры в базе</label><label><input type="checkbox" id="save_motion_frames"> Сохранять кадры событий Motion</label><small>Локально в SQLite. Для записи кадров включите сохранение наблюдений и примените настройки.</small></div>
 </section>
-<section class="settings-panel">
-  <h2><button type="button" class="panel-toggle" id="settings-diagnostics-toggle" aria-expanded="false" aria-controls="settings-diagnostics"><span class="panel-arrow" aria-hidden="true"></span><span>Диагностика</span></button></h2>
-  <div id="settings-diagnostics" class="settings-content" hidden><div class="bottom"><section><h2>Последний кадр для языковой модели</h2><div class="last-frame"><span id="last-placeholder">Нет кадра</span><img id="last" alt="Последний кадр"></div><small id="stamp"></small></section><section><h2>Статус</h2><pre id="status">Подключение…</pre></section></div></div>
-</section>
 <button type="button" id="save">Применить настройки</button>
 </aside>
 <div class="splitter" id="split-left" role="separator" tabindex="0" aria-label="Ширина левой колонки" aria-orientation="vertical" title="Перетащите; двойной щелчок — сброс"></div>
@@ -66,6 +62,7 @@
   <form id="question"><textarea id="text" rows="3" aria-label="Запрос к модели"></textarea><button>Отправить</button></form>
 </section>
 </aside></main>
+<dialog id="debug-dialog" class="event-modal"><div class="event-modal-header"><strong>Диагностика</strong><button type="button" id="debug-close" aria-label="Закрыть диагностику">×</button></div><div class="bottom"><section><h2>Последний кадр для языковой модели</h2><div class="last-frame"><span id="last-placeholder">Нет кадра</span><img id="last" alt="Последний кадр"></div><small id="stamp"></small></section><section><h2>Статус</h2><pre id="status">Подключение…</pre></section></div></dialog>
 <dialog id="event-archive-dialog" class="event-modal"><div class="event-modal-header"><strong>Архив событий</strong><button type="button" id="archive-close" aria-label="Закрыть архив">×</button></div><div id="archive-items" class="archive-items"></div><button type="button" id="archive-more" hidden>Более ранние события</button></dialog>
 <dialog id="event-evidence-dialog" class="event-modal evidence-modal"><div class="event-modal-header"><strong>Кадры события Motion</strong><button type="button" id="evidence-close" aria-label="Закрыть кадры">×</button></div><p id="evidence-status" class="muted"></p><div id="evidence-phases" class="evidence-phases"></div><div id="evidence-view" class="evidence-view" hidden><div class="evidence-image"><img id="evidence-image" alt="Сохранённый кадр"><svg id="evidence-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="Области движения"></svg></div></div><p id="evidence-meta" class="muted"></p><label><input type="checkbox" id="evidence-boxes" checked> Показывать области движения</label></dialog>
-<div id="error" role="alert"></div><script src="app.js?v=0.0.27"></script></body></html>
+<div id="error" role="alert"></div><script src="app.js?v=0.0.28"></script></body></html>

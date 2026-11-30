@@ -202,14 +202,14 @@ header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
 #metrics .metric + .metric::before { content:"·"; color:var(--muted); margin-right:10px; }
 #metrics .metric-number { color:#ffab55; }
 
-/* Keep the workspace focused on the image; diagnostics live in the sidebar. */
+/* Keep the workspace focused on the image; diagnostics live in a separate dialog. */
 .quick-controls {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
 .quick-controls label {display:flex;align-items:center;gap:3px;margin:0;white-space:nowrap;font-size:12px;}
 .quick-controls label:has(input:checked) {color:var(--green);}
 .quick-controls label:has(input:disabled) {opacity:.5;}
 .quick-controls input {margin:0;}
-#settings-diagnostics .bottom {display:block;max-height:none;margin-top:8px;}
-#settings-diagnostics .bottom section {margin-top:6px;}
+#debug-dialog .bottom {max-height:none;margin-top:8px;}
+#debug-dialog .bottom section {margin-top:6px;}
 #settings-detector .detector-actions {flex-wrap:wrap;}
 #motion-overlay {position:absolute;pointer-events:none;z-index:1;}
 #motion-overlay rect {fill:none;stroke:#ff9b55;stroke-dasharray:6 4;stroke-width:2;vector-effect:non-scaling-stroke;}
@@ -237,3 +237,5 @@ header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
 .evidence-image svg { pointer-events: none; }
 .evidence-image rect { fill: none; stroke: #f0a44d; stroke-width: 2; stroke-dasharray: 5 4; vector-effect: non-scaling-stroke; }
 .event-modal [hidden] { display: none !important; }
+
+#debug-open {padding:3px 9px;font-size:12px;flex:none;}

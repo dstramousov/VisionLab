@@ -197,7 +197,7 @@ class PanelTest(unittest.TestCase):
             page.evaluate("initializeSettingsPanels()")
             self.assertEqual(page.locator('.settings-content:visible').count(), 0)
             page.evaluate("localStorage.setItem('visionlab.settings-panels', '[\"analysis\",\"engineering\"]'); initializeSettingsPanels()")
-            for panel in ('model', 'storage', 'tracking', 'diagnostics'):
+            for panel in ('model', 'storage', 'tracking'):
                 self.assertTrue(page.locator(f'#settings-{panel}').is_visible())
             page.evaluate("localStorage.setItem('visionlab.settings-panels', 'invalid'); initializeSettingsPanels()")
             self.assertTrue(page.locator('#settings-source').is_visible())
@@ -411,9 +411,11 @@ class PanelTest(unittest.TestCase):
             page.evaluate("async () => {testStatus.static_image=false; testStatus.camera=true;testStatus.camera_active=true; await refresh();}")
             self.assertTrue(page.locator('#cam').is_visible())
             self.assertFalse(page.locator('.bottom').is_visible())
-            page.click('#settings-diagnostics-toggle')
-            self.assertTrue(page.locator('#settings-diagnostics .bottom').is_visible())
-            page.click('#settings-diagnostics-toggle')
+            self.assertEqual(page.locator('#settings-diagnostics-toggle').count(), 0)
+            page.click('#debug-open')
+            self.assertTrue(page.locator('#debug-dialog .bottom').is_visible())
+            page.click('#debug-close')
+            self.assertFalse(page.locator('#debug-dialog').is_visible())
             self.assertFalse(page.locator('#photo-pick').is_visible())
             page.click('#mode-photo')
             page.wait_for_function("document.getElementById('mode-photo').getAttribute('aria-pressed')==='true'")

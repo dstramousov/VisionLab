@@ -160,3 +160,9 @@
 - Organize scene analysis, tracking, storage and diagnostics by subsystem; keep existing controls and APIs available.
 - Read model instructions from config/prompts/qwen.txt and smolvlm.txt; preserve legacy instructions locally and retain generation parameters.
 - Keep the legacy periodic Analyze switch until the event dispatcher replaces it; remove redundant combined stop control.
+
+## v0.0.28
+
+- Introduce typed visual event delivery; keep raw automatic detector samples out of the journal.
+- Confirm per-class counts with three consecutive samples for baseline/increase and five for decrease; reset on source discontinuity. Manual snapshots remain unchanged.
+- Move diagnostics to a header Debug dialog. No autonomous model actions yet.

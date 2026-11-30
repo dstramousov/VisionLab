@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 import tempfile
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, closing, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +36,7 @@ from backend.multitracking import MultiTracker, gray_frame
 from backend.motion import MotionCommand, MotionSensor, MotionSettings
 from backend import event_archive
 from backend.event_archive import EvidenceFrame, MotionEvidence
+from backend.dispatcher import CountStabilizer, EventDispatcher, EventType, VisualEvent
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
@@ -178,7 +179,18 @@ class Lab:
         self.error = ''
         self.duration = 0.0
         self.events: list[dict[str, Any]] = []
+        self.dispatcher = EventDispatcher(self.append_event)
+        self.count_stabilizer = CountStabilizer()
         self.worker: threading.Thread | None = None
+
+    def append_event(self, event: dict[str, Any]) -> None:
+        """Append to the bounded session journal under the state lock."""
+        self.events = (self.events + [event])[-100:]
+
+    def publish_event(self, kind: EventType, event: dict[str, Any],
+                      epoch: int | None = None) -> dict[str, Any]:
+        """Deliver a structured event to the journal without starting inference."""
+        return self.dispatcher.publish(VisualEvent(kind, self.orientation_epoch if epoch is None else epoch, event))
 
     def setup(self) -> None:
         DATA.mkdir(mode=0o700, exist_ok=True)
@@ -225,7 +237,7 @@ class Lab:
         stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
         event = {'captured': stamp, 'kind': 'tracking', 'question': '',
                  'answer': message, 'seconds': 0, 'reasoning': ''}
-        self.events = (self.events + [event])[-100:]
+        event = self.publish_event(EventType.TRACKING_UPDATE, event)
         if self.settings.save_observations:
             try:
                 with sqlite3.connect(DATA / 'observations.sqlite3') as db:
@@ -306,7 +318,7 @@ class Lab:
         if transition == 'end':
             self.finish_motion_evidence('complete' if sample else 'interrupted', sample, duration)
             self.motion_started = None
-        self.events = (self.events + [event])[-100:]
+        event = self.publish_event(EventType.MOTION_START if transition == 'start' else EventType.MOTION_END, event)
         if self.settings.save_observations:
             try:
                 with sqlite3.connect(DATA / 'observations.sqlite3', timeout=0.1) as db:
@@ -900,7 +912,10 @@ class Lab:
             with self.lock:
                 self.duration = elapsed
                 self.tokens_per_second = speed
-                self.events = (self.events + [event])[-100:]
+                if event['kind'] == 'question':
+                    self.append_event(event)
+                else:
+                    self.publish_event(EventType.ANALYSIS_COMPLETED, event, epoch)
                 self.pending = None
         except Exception as exc:
             LOG.exception('Inference failed')
@@ -922,13 +937,14 @@ class Lab:
 
     def clear_detection(self) -> None:
         """Invalidate the detector snapshot while holding the state lock."""
+        self.count_stabilizer.reset()
         self.detection_revision += 1
         self.detection = self.detection_frame = None
         self.multi_tracker.reset()
         self.detector_samples.clear()
         self.live_revision += 1
 
-    def submit_detection(self, value: DetectionRequest) -> None:
+    def submit_detection(self, value: DetectionRequest, automatic: bool = False) -> None:
         """Reserve the current frame for a one-shot detector job."""
         with self.lock:
             if self.detector_busy or not self.frame or not self.detector_ready():
@@ -942,11 +958,12 @@ class Lab:
             media = self.video_file.state() if self.video_file else None
             sequence = self.frame_sequence if self.detector_auto else None
             source_gray = self.multi_tracker.gray if sequence == self.multi_tracker.sequence else None
-        threading.Thread(target=self.detect, args=(value, frame, stamp, revision, settings, media, sequence, source_gray), daemon=True).start()
+        threading.Thread(target=self.detect, args=(value, frame, stamp, revision, settings, media, sequence, source_gray, automatic), daemon=True).start()
 
     def detect(self, value: DetectionRequest, frame: bytes, stamp: str, revision: int,
                settings: Settings, media: dict[str, Any] | None = None,
-               sequence: int | None = None, source_gray: np.ndarray | None = None) -> None:
+               sequence: int | None = None, source_gray: np.ndarray | None = None,
+               automatic: bool = False) -> None:
         """Run detection and publish counts plus the unmodified source frame."""
         start = time.monotonic()
         try:
@@ -981,17 +998,36 @@ class Lab:
                 self.detection = {**event, 'counts': totals, 'revision': revision}
                 self.detection_frame = frame
                 self.detector_duration = elapsed
-                self.events = (self.events + [event])[-100:]
-            if settings.save_observations:
-                with sqlite3.connect(DATA / 'observations.sqlite3') as db:
-                    db.execute('INSERT INTO events (captured,kind,question,answer,seconds,settings,frame) VALUES (?,?,?,?,?,?,?)',
-                               (stamp, 'detection', event['question'], json.dumps(event, ensure_ascii=False),
-                                elapsed, settings.model_dump_json(), frame if settings.save_frames else None))
+                if automatic:
+                    if sequence is None or self.detector_auto is None:
+                        return
+                    key = (self.orientation_epoch, tuple(value.classes), value.confidence)
+                    changes = self.count_stabilizer.observe(key, sequence, totals)
+                    journal = []
+                    for change in changes:
+                        label, previous, current = (change['label'], change['previous'], change['current'])
+                        event_type = (EventType.DETECTION_BASELINE if previous is None
+                                      else EventType.OBJECT_COUNT_CHANGED)
+                        message = (f'Начальное подтверждённое количество {label}: {current}'
+                                   if previous is None else
+                                   f'Подтверждённое изменение количества {label}: {previous} → {current}')
+                        journal.append(self.publish_event(event_type, {
+                            **event, 'answer': 'YOLOE: ' + message, 'count_change': change,
+                            'frame_sequence': sequence}))
+                else:
+                    journal = [self.publish_event(EventType.DETECTION_SNAPSHOT, event)]
+            if settings.save_observations and journal:
+                with closing(sqlite3.connect(DATA / 'observations.sqlite3')) as db, db:
+                    db.executemany('INSERT INTO events (captured,kind,question,answer,seconds,settings,frame) VALUES (?,?,?,?,?,?,?)',
+                                   [(stamp, 'detection', item['question'], json.dumps(item, ensure_ascii=False),
+                                     elapsed, settings.model_dump_json(), frame if settings.save_frames else None)
+                                    for item in journal])
         except Exception as exc:
             LOG.exception('Detection failed')
             with self.lock:
                 if revision == self.detection_revision:
                     self.detector_error = str(exc)
+                    self.count_stabilizer.reset()
                     self.detector_auto = None
                     self.multi_tracker.reset()
                     self.live_revision += 1
@@ -1157,9 +1193,10 @@ class Lab:
                 if (self.detector_auto and not self.detector_busy and self.frame
                         and not self.static_image and time.monotonic() >= self.detector_next):
                     try:
-                        self.submit_detection(self.detector_auto.request)
+                        self.submit_detection(self.detector_auto.request, automatic=True)
                     except RuntimeError as exc:
                         self.detector_error = str(exc)
+                        self.count_stabilizer.reset()
                         self.detector_auto = None
                 if (self.tracking and self.focus and not self.busy and not self.auto
                         and self.focus['state'] in ('lost', 'missing', 'limit', 'invalid', 'error')
@@ -1213,7 +1250,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.27', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.28', lifespan=lifespan)
 
 
 @app.middleware('http')

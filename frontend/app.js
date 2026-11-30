@@ -75,7 +75,7 @@ function initializePanels() {
 
 // Settings sections are independent; keep unsaved controls mounted.
 const settingsPanelKey = 'visionlab.settings-panels';
-const settingsPanels = ['source', 'model', 'detector', 'motion', 'tracking', 'storage', 'diagnostics'];
+const settingsPanels = ['source', 'model', 'detector', 'motion', 'tracking', 'storage'];
 
 function setSettingsPanels(panels, persist = true) {
   for (const key of settingsPanels) {
@@ -96,7 +96,7 @@ function toggleSettingsPanel(panel) {
 function initializeSettingsPanels() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(settingsPanelKey)); } catch (_) { /* Use default. */ }
-  const legacy = {analysis: ['model', 'storage'], instruction: ['model'], engineering: ['tracking', 'diagnostics']};
+  const legacy = {analysis: ['model', 'storage'], instruction: ['model'], engineering: ['tracking'], diagnostics: []};
   const valid = Array.isArray(saved) && saved.every(key => typeof key === 'string' && (settingsPanels.includes(key) || Object.hasOwn(legacy, key)));
   setSettingsPanels(valid ? [...new Set(saved.flatMap(key => legacy[key] || [key]))] : ['source'], false);
   for (const key of settingsPanels) {
@@ -314,6 +314,8 @@ async function loadArchive(reset = false) {
   finally { archiveLoading = false; $('archive-more').disabled = false; }
 }
 $('events-archive').onclick = () => { $('event-archive-dialog').showModal(); loadArchive(true); };
+$('debug-open').onclick = () => $('debug-dialog').showModal();
+$('debug-close').onclick = () => $('debug-dialog').close();
 $('archive-close').onclick = () => $('event-archive-dialog').close();
 $('archive-more').onclick = () => loadArchive();
 $('evidence-close').onclick = () => $('event-evidence-dialog').close();

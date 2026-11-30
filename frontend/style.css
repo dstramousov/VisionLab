@@ -239,3 +239,8 @@ header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
 .event-modal [hidden] { display: none !important; }
 
 #debug-open {padding:3px 9px;font-size:12px;flex:none;}
+
+/* Keep dispatcher telemetry separate from transient live detection overlays. */
+.rule-telemetry { display:grid; gap:4px; margin-top:6px; }
+.rule-telemetry small { display:block; overflow-wrap:anywhere; }
+.rule-telemetry small:empty { display:none; }

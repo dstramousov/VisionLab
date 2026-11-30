@@ -178,3 +178,15 @@
 - Add opt-in Motion → YOLOE event scheduling with bounded coalescing, manual priority and source-clock grace period.
 - Preserve confirmed counts during idle windows; disarm on source discontinuities and explicit stops. Keep models loaded and manual controls available.
 - Add dispatcher controls and status; default new detector intervals to 0.2 seconds. Update README and three-step roadmap.
+
+## 0.0.31
+
+- Show Auto session and cycle detector counters, latest accepted counts, frame age and last confirmed counts independently of the live overlay.
+- Summarize each finished or interrupted motion-triggered window in the event journal and SQLite, including zero results, count ranges, failures and discarded jobs.
+- Keep confirmation thresholds, model behavior and manual scheduling unchanged; update the three-step roadmap.
+
+## 0.0.32
+
+- Add opt-in Qwen Sensor Fusion with timestamped detector, motion and tracking evidence frozen at request submission. Distinguish missing, nearby and historical evidence; omit stale boxes.
+- Show the last request evidence in Debug. No new detector calls or automatic model loading.
+- Update README and three-step roadmap.

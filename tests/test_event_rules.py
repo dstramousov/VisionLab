@@ -1,5 +1,11 @@
 """Exercise the motion rule without loading a GPU model or a physical camera."""
+import json
+import sqlite3
 import unittest
+from contextlib import closing
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 from backend.app import Lab, motion_rule, detect, detector_auto
@@ -120,3 +126,116 @@ class EventRuleTest(unittest.TestCase):
         self.lab.tick_rule()
         self.assertIsNone(self.lab.rule.schedule)
         self.assertIsNone(self.lab.detector_auto)
+
+    def submit_sample(self, count: int, *, automatic: bool = True,
+                      run: bool = True) -> tuple:
+        """Capture the actual worker arguments and optionally run a fake inference."""
+        self.lab.frame_sequence += 1
+        self.lab.frame_time = (datetime.now().astimezone() - timedelta(seconds=2)).isoformat()
+        with patch('backend.app.threading.Thread') as thread:
+            self.lab.submit_detection(self.schedule.request, automatic=automatic)
+            job = thread.call_args.kwargs
+        response = MagicMock()
+        response.json.return_value = {'detections': [
+            {'label': 'person', 'confidence': .9, 'box': [.1, .1, .2, .2]}
+            for _ in range(count)], 'device': 'test'}
+        if run:
+            with patch('backend.app.requests.post', return_value=response):
+                job['target'](*job['args'])
+        return job, response
+
+    def start_cycle(self) -> None:
+        self.event(EventType.MOTION_START)
+        self.lab.tick_rule()
+
+    def finish_cycle(self) -> dict:
+        self.event(EventType.MOTION_END)
+        self.clock += self.lab.rule.quiet_seconds
+        self.lab.tick_rule()
+        return self.lab.events[-1]
+
+    def test_cycle_reports_raw_results_and_confirmed_separately(self) -> None:
+        self.arm()
+        self.start_cycle()
+        for count in (3, 3, 3, 1, 2):
+            self.submit_sample(count)
+        status = self.lab.rule_status()
+        self.assertEqual(status['completed'], 5)
+        self.assertEqual(status['last_measurement']['counts'], {'person': 2})
+        self.assertEqual(status['last_confirmed'], {'person': 3})
+        self.assertGreaterEqual(status['last_measurement']['age_seconds'], 2)
+        summary = self.finish_cycle()
+        self.assertEqual(summary['cycle']['minimum'], {'person': 1})
+        self.assertEqual(summary['cycle']['maximum'], {'person': 3})
+        self.assertIn('последний кадр: person: 2', summary['answer'])
+        self.assertEqual(self.lab.rule_status()['last_measurement']['counts'], {'person': 2})
+        self.assertIsNone(self.lab.detection)
+        self.assertFalse(self.lab.rule.running)
+        self.assertEqual(sum(e['event_type'] == 'DETECTION_BASELINE' for e in self.lab.events), 1)
+        self.start_cycle()
+        self.submit_sample(3)
+        self.assertEqual(self.lab.rule_status()['cycle']['completed'], 1)
+        self.assertEqual(self.lab.rule_status()['completed'], 6)
+
+    def test_zero_empty_and_discarded_cycles_are_distinct(self) -> None:
+        self.arm()
+        self.start_cycle()
+        self.submit_sample(0)
+        summary = self.finish_cycle()
+        self.assertEqual(summary['cycle']['last']['counts'], {'person': 0})
+        self.start_cycle()
+        job, response = self.submit_sample(4, run=False)
+        summary = self.finish_cycle()
+        self.assertIsNone(summary['cycle']['last'])
+        self.assertEqual(summary['cycle']['unaccepted'], 1)
+        self.assertIn('Нет успешных измерений', summary['answer'])
+        with patch('backend.app.requests.post', return_value=response):
+            job['target'](*job['args'])
+        self.assertEqual(self.lab.rule_status()['completed'], 1)
+        self.assertEqual(self.lab.rule_status()['last_measurement']['counts'], {'person': 0})
+        self.assertIsNone(self.lab.rule_status()['cycle']['last'])
+        self.lab.reset_source_history()
+        self.assertIsNone(self.lab.rule_status()['last_measurement'])
+        self.assertIsNone(self.lab.rule_status()['cycle'])
+
+    def test_failure_is_not_zero_or_success(self) -> None:
+        self.arm()
+        self.start_cycle()
+        job, _ = self.submit_sample(0, run=False)
+        with patch('backend.app.requests.post', side_effect=RuntimeError('fake failure')):
+            job['target'](*job['args'])
+        summary = self.lab.events[-1]
+        self.assertEqual(summary['cycle']['failed'], 1)
+        self.assertEqual(summary['cycle']['completed'], 0)
+        self.assertEqual(summary['cycle']['unaccepted'], 0)
+        self.assertIsNone(summary['cycle']['last'])
+        self.assertFalse(self.lab.rule_status()['enabled'])
+        self.assertEqual(self.lab.rule_status()['failed'], 1)
+
+    def test_manual_detection_not_counted_in_auto_cycle(self) -> None:
+        self.arm()
+        self.start_cycle()
+        self.submit_sample(2)
+        self.submit_sample(5, automatic=False)
+        self.assertEqual(self.lab.rule_status()['completed'], 1)
+        self.assertEqual(self.lab.rule_status()['last_measurement']['counts'], {'person': 2})
+        self.assertEqual(self.finish_cycle()['cycle']['completed'], 1)
+
+    def test_summary_persisted_on_interrupt(self) -> None:
+        with TemporaryDirectory() as directory, patch('backend.app.DATA', Path(directory)):
+            path = Path(directory) / 'observations.sqlite3'
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('CREATE TABLE events (id INTEGER PRIMARY KEY, captured TEXT, kind TEXT, question TEXT, answer TEXT, seconds REAL, settings TEXT, frame BLOB)')
+            self.lab.settings.save_observations = True
+            self.arm()
+            self.start_cycle()
+            self.submit_sample(2)
+            self.lab.disarm_rule('Остановлен пользователем')
+            with closing(sqlite3.connect(path)) as db:
+                rows = db.execute("SELECT answer FROM events WHERE kind='dispatcher' ORDER BY id").fetchall()
+            self.assertEqual(len(rows), 3)
+            summary = json.loads(rows[-1][0])
+            self.assertEqual(summary['cycle']['last']['counts'], {'person': 2})
+            self.assertEqual(summary['cycle']['completed'], 1)
+            self.assertEqual(summary['event_type'], 'RULE_TRANSITION')
+            self.assertEqual(self.lab.rule_status()['last_measurement']['counts'], {'person': 2})

@@ -14,14 +14,15 @@ function loadSettings(s) {
   $('model_id').replaceChildren(...s.models.filter(m=>m.id!=='yoloe').map(m=>{const o=new Option(m.name+(m.supported?(m.installed?'':' — нет весов'):' — позже'),m.id);o.disabled=!m.supported||!m.installed;return o;}));
   $('model_id').value=s.settings.model_id;
   $('thinking-control').hidden=s.settings.model_id!=='qwen';
+  $('fusion-control').hidden=s.settings.model_id!=='qwen';
   $('camera').replaceChildren(...[...new Set([s.settings.camera,...s.devices])].map(v=>new Option(v,v)));
   $('camera').value=s.settings.camera; $('resolution').value=`${s.settings.width}x${s.settings.height}`;
   for(const k of ['fps','interval','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
-  for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','mirror','vertical_flip','thinking']) $(k).checked=s.settings[k];
+  for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','mirror','vertical_flip','thinking','sensor_fusion']) $(k).checked=s.settings[k];
 }
 async function save() {
   const [width,height]=$('resolution').value.split('x').map(Number);
-  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),thinking:$('thinking').checked,mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
+  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),thinking:$('thinking').checked,sensor_fusion:$('sensor_fusion').checked,mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
 }
 // Panel preference is browser-local; neither switch changes the backend session.
 const panelStorageKey = 'visionlab.right-panel';
@@ -581,6 +582,7 @@ async function refresh() {
     $('detect-result').textContent=s.detection?Object.entries(s.detection.counts).map(([label,n])=>`${label}: ${n}`).join(' · ')+` | ${s.detection.seconds} сек. · ${s.detection.device}`+(s.detection.video_position==null?'':` · кадр ${s.detection.video_frame+1} · ${formatTime(s.detection.video_position,true)}`)+(s.detector_busy?' · обновление…':''):s.detector_busy?'Детекция…':(s.detector_error||'');
     if(s.last_time&&s.last_time!==lastStamp){lastStamp=s.last_time;$('last').src='/api/last?t='+Date.now();$('stamp').textContent=s.last_time;$('last-placeholder').hidden=true;}
     $('status').textContent=`Источник: ${media?'видеофайл':s.static_image?'фото':s.camera?'камера':'выключен'}\nМодель: ${s.model?'готова':s.model_active?'загрузка…':'выключена'}\nYOLOE: ${s.detector_ready?'готов':s.detector_active?'загрузка…':'выключен'}\nАвтоанализ: ${s.auto?'включён':'выключен'}\nЗапрос: ${s.busy?`выполняется (${s.elapsed} сек.)`:'ожидание'}\nПоследний анализ: ${s.duration} сек.\nРазница кадров: ${s.change_score}%`;
+    $('fusion-debug').textContent = s.last_fusion ? JSON.stringify(s.last_fusion, null, 2) : 'Нет данных';
     renderQuickControls(s);
     renderMetrics(s, media);
     if(s.error)$('error').textContent=s.error;
@@ -846,9 +848,16 @@ function renderQuickControls(s) {
   for(const id of ['detect-classes','detect-confidence','detect-interval']) $(id).disabled=!!rule.enabled;
   const ruleText=rule.enabled?(rule.running?(rule.moving?'Детекция':'Детекция · задержка'):'Ожидание движения'):'Выкл.';
   setSettingsIndicator('dispatcher',rule.enabled?'ready':'off',ruleText);
-  $('rule-status').textContent=rule.enabled?`Состояние: ${ruleText} · очередь: ${rule.queued||0} · завершено: ${rule.completed||0}`:'';
-  const confirmed=Object.entries(rule.last_confirmed||{}).map(([label,n])=>`${label}: ${n}`).join(' · ');
-  $('rule-counts').textContent=rule.enabled&&confirmed?`Последнее подтверждённое (не текущий кадр): ${confirmed}`:'';
+  const formatCounts=values=>Object.entries(values||{}).map(([label,n])=>`${label}: ${n}`).join(' · ');
+  const sample=rule.last_measurement, cycle=rule.cycle;
+  const hasSession=!!(rule.enabled||cycle||sample);
+  $('rule-status').textContent=hasSession?`Состояние: ${ruleText} · очередь: ${rule.queued||0}`:'';
+  $('rule-jobs').textContent=hasSession?`${rule.enabled?'Сеанс Auto':'Последний сеанс Auto'}: выполнено ${rule.completed||0} из ${rule.submitted||0} · ошибок: ${rule.failed||0}`:'';
+  $('rule-last').textContent=hasSession?(sample?`Последняя детекция: ${formatCounts(sample.counts)} · возраст кадра: ${sample.age_seconds==null?'—':sample.age_seconds+' сек.'}`:'Последняя детекция: ещё нет данных'):'';
+  const confirmed=formatCounts(rule.last_confirmed);
+  $('rule-counts').textContent=hasSession?`Последнее подтверждённое (не текущий кадр): ${confirmed||'ещё нет данных'}`:'';
+  const cycleLast=cycle?.last;
+  $('rule-cycle').textContent=cycle?`Цикл №${cycle.number} (${rule.running?'активен':'завершён'}): ${cycle.completed} из ${cycle.submitted} · ${cycleLast?formatCounts(cycleLast.counts):'нет успешных измерений'}`:'';
   $('motion-result').textContent=motion?.enabled&&temporal?`Изменение: ${motion.intensity}% · областей: ${motion.boxes?.length||0}`:'';
 }
 function motionBody(enabled) {

@@ -172,3 +172,9 @@ Initial control and observation panel.
 - Introduce typed visual event delivery; keep raw automatic detector samples out of the journal.
 - Confirm per-class counts with three consecutive samples for baseline/increase and five for decrease; reset on source discontinuity. Manual snapshots remain unchanged.
 - Move diagnostics to a header Debug dialog. No autonomous model actions yet.
+
+## v0.0.28 -> v0.0.29
+
+- Default to non-thinking Qwen scene requests; expose an optional model-specific Thinking switch. Router and grounding remain non-thinking.
+- Use 512/128/256 token defaults for Qwen/SmolVLM 500M/2.2B; migrate matching legacy defaults without replacing customized profiles.
+- Bypass the router for common direct scene descriptions in Russian and English. No new engines or event rules.

@@ -40,7 +40,7 @@ class PromptConfigTest(unittest.TestCase):
             self.assertEqual(client.post('/api/settings', json=values).status_code, 200)
             self.assertEqual(lab.settings.prompt, model_prompt('smol22'))
             self.assertEqual(lab.settings.max_tokens, 256)
-            self.assertEqual(lab.settings.generation_profiles['qwen'].max_tokens, 2048)
+            self.assertEqual(lab.settings.generation_profiles['qwen'].max_tokens, 512)
 
     def test_legacy_instructions_are_backed_up(self) -> None:
         lab = Lab()

@@ -13,14 +13,15 @@ function actionButton(id, active, on, off, a, b) {
 function loadSettings(s) {
   $('model_id').replaceChildren(...s.models.filter(m=>m.id!=='yoloe').map(m=>{const o=new Option(m.name+(m.supported?(m.installed?'':' — нет весов'):' — позже'),m.id);o.disabled=!m.supported||!m.installed;return o;}));
   $('model_id').value=s.settings.model_id;
+  $('thinking-control').hidden=s.settings.model_id!=='qwen';
   $('camera').replaceChildren(...[...new Set([s.settings.camera,...s.devices])].map(v=>new Option(v,v)));
   $('camera').value=s.settings.camera; $('resolution').value=`${s.settings.width}x${s.settings.height}`;
   for(const k of ['fps','interval','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
-  for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','mirror','vertical_flip']) $(k).checked=s.settings[k];
+  for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','mirror','vertical_flip','thinking']) $(k).checked=s.settings[k];
 }
 async function save() {
   const [width,height]=$('resolution').value.split('x').map(Number);
-  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
+  await api('settings',{model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),thinking:$('thinking').checked,mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked});
 }
 // Panel preference is browser-local; neither switch changes the backend session.
 const panelStorageKey = 'visionlab.right-panel';

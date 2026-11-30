@@ -35,19 +35,44 @@ def model_prompt(model_id: str) -> str:
 class GenerationProfile(BaseModel):
     """Bounded generation settings for one model."""
 
-    max_tokens: int = Field(default=2048, ge=128, le=4096)
+    max_tokens: int = Field(default=512, ge=128, le=4096)
     temperature: float = Field(default=0.4, ge=0, le=2)
     prompt: str = Field(min_length=1, max_length=4000)
     repeat_penalty: float = Field(default=1.1, ge=1, le=2)
     repeat_last_n: int = Field(default=128, ge=0, le=1024)
+    thinking: bool = False
 
 
 def default_profile(model_id: str) -> GenerationProfile:
     """Return defaults without overriding a previously saved profile."""
     if model_id == 'qwen':
         return GenerationProfile(prompt=model_prompt(model_id), repeat_penalty=1.0)
-    return GenerationProfile(max_tokens=256, temperature=0.2,
+    return GenerationProfile(max_tokens=128 if model_id == 'smol500' else 256, temperature=0.2,
                              prompt=model_prompt(model_id))
+
+
+def migrate_generation_defaults(model_id: str, values: dict) -> dict:
+    """Upgrade untouched legacy defaults while preserving custom profiles.
+
+    Args:
+        model_id: Scene model identifier.
+        values: Previously saved generation settings.
+
+    Returns:
+        A copy with the new Thinking setting and any updated default limit.
+    """
+    result = dict(values)
+    if 'thinking' in result:
+        return result
+    legacy = {
+        'qwen': (2048, 0.4, 1.0, 128),
+        'smol500': (256, 0.2, 1.1, 128),
+    }
+    fields = ('max_tokens', 'temperature', 'repeat_penalty', 'repeat_last_n')
+    if model_id in legacy and tuple(result.get(key) for key in fields) == legacy[model_id]:
+        result['max_tokens'] = default_profile(model_id).max_tokens
+    result['thinking'] = False
+    return result
 
 
 def repeated_suffix(text: str) -> bool:

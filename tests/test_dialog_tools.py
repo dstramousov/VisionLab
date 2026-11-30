@@ -42,7 +42,7 @@ class DialogueToolsTest(unittest.TestCase):
             values = lab.settings.model_dump()
             values.update(model_id='smol500', max_tokens=768)
             self.assertEqual(client.post('/api/settings', json=values).status_code, 200)
-            self.assertEqual(lab.settings.max_tokens, 256)
+            self.assertEqual(lab.settings.max_tokens, 128)
             self.assertEqual(lab.settings.repeat_penalty, 1.1)
             values = lab.settings.model_dump()
             values.update(model_id='qwen', max_tokens=384)

@@ -67,7 +67,8 @@ class DialogTest(unittest.TestCase):
         lab = Lab()
         for text in ('Опиши подробно что на фото', 'Опиши подробно, что на фото.',
                      'Опиши, что изображено на фотографии', 'Опиши изображение подробно',
-                     'Describe this image in detail.'):
+                     'Describe this image in detail.', 'опиши что видишь',
+                     'Опиши, что видишь', 'describe what you see'):
             with self.subTest(text=text), patch.object(lab, 'submit') as submit, \
                     patch('backend.app.requests.post') as post:
                 self.assertTrue(direct_question(text))

@@ -28,7 +28,7 @@ from backend.grounding import parse_box
 from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question, question_fallback
 from backend.models import MODELS, catalog
 from backend.detection import DetectionRequest, DetectorSchedule, validate_detections, counts
-from backend.generation import GenerationProfile, default_profile, model_prompt, repeated_suffix
+from backend.generation import GenerationProfile, default_profile, migrate_generation_defaults, model_prompt, repeated_suffix
 from backend.attention import crop_region, restore_box, overlap
 from backend.tracking import pixel_box, create_tracker
 from backend.video import MAX_VIDEO_BYTES, VideoCommand, VideoPlayback
@@ -88,10 +88,11 @@ class Settings(BaseModel):
     save_observations: bool = True
     save_frames: bool = False
     save_motion_frames: bool = False
-    max_tokens: int = Field(default=2048, ge=128, le=4096)
+    max_tokens: int = Field(default=512, ge=128, le=4096)
     temperature: float = Field(default=0.4, ge=0, le=2)
     repeat_penalty: float = Field(default=1.0, ge=1, le=2)
     repeat_last_n: int = Field(default=128, ge=0, le=1024)
+    thinking: bool = False
     generation_profiles: dict[str, GenerationProfile] = Field(default_factory=dict)
     mirror: bool = False
     vertical_flip: bool = False
@@ -211,6 +212,11 @@ class Lab:
                 if legacy and not backup.exists():
                     with backup.open('x', encoding='utf-8') as stream:
                         json.dump(legacy, stream, ensure_ascii=False, indent=2)
+                raw = migrate_generation_defaults(raw['model_id'], raw)
+                raw['generation_profiles'] = {
+                    key: migrate_generation_defaults(key, profile)
+                    for key, profile in raw.get('generation_profiles', {}).items()
+                }
                 raw['prompt'] = model_prompt(raw['model_id'])
                 self.settings = Settings.model_validate(raw)
             except (OSError, ValueError):
@@ -810,8 +816,11 @@ class Lab:
                     focus = dict(self.focus) if self.focus else None
                 payload['messages'][0]['content'] += '\nТекущий фокус системы: ' + json.dumps(focus, ensure_ascii=False)
                 payload['messages'][1:1] = history
-            if settings.model_id == 'qwen' and kind in ('focus', 'track', 'refine', 'verify'):
-                payload['chat_template_kwargs'] = {'enable_thinking': False}
+            if settings.model_id == 'qwen':
+                # Localization must remain deterministic JSON even in Thinking mode.
+                payload['chat_template_kwargs'] = {
+                    'enable_thinking': settings.thinking and kind not in ('focus', 'track', 'refine', 'verify'),
+                }
             raw_answer = reasoning = ''
             speed = None
             finish = None
@@ -1250,7 +1259,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.28', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.29', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -1294,13 +1303,15 @@ def settings(value: Settings) -> dict[str, bool]:
             configured_prompt = model_prompt(value.model_id)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        fields = ('prompt', 'max_tokens', 'temperature', 'repeat_penalty', 'repeat_last_n')
+        fields = ('prompt', 'max_tokens', 'temperature', 'repeat_penalty', 'repeat_last_n', 'thinking')
         profiles = dict(old.generation_profiles)
         profiles[old.model_id] = GenerationProfile(**{**{key: getattr(value, key) for key in fields}, 'prompt': old.prompt})
         if old.model_id != value.model_id:
             profile = profiles.get(value.model_id, default_profile(value.model_id))
             value = value.model_copy(update=profile.model_dump())
         value = value.model_copy(update={'prompt': configured_prompt})
+        if value.model_id != 'qwen':
+            value = value.model_copy(update={'thinking': False})
         profiles[value.model_id] = GenerationProfile(**{key: getattr(value, key) for key in fields})
         value = value.model_copy(update={'generation_profiles': profiles})
         temp = DATA / 'settings.tmp'

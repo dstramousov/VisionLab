@@ -141,3 +141,9 @@
 - Shared Motion, YOLOE, Track and Analyze controls; relocate existing diagnostic controls.
 - CPU motion sensing with noise filtering, local regions and start/end events.
 - Preserve photos, models and existing playback controls.
+
+## 0.0.25
+
+- Set default desktop column proportions to 21 / 57 / 22; retain custom splitter widths.
+- Rename the observation panel to Events and indicate language-model readiness in the dialogue title.
+- Preserve source switching, camera settings and inference behavior.

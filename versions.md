@@ -147,3 +147,9 @@ Initial control and observation panel.
 - Move operational switches to the workspace header and diagnostics to the sidebar.
 - Add independent OpenCV motion sensing and motion transition events for temporal sources.
 - Preserve clean source frames and render motion regions in a separate overlay.
+
+## v0.0.24 -> v0.0.25
+
+- Set default desktop column proportions to 21 / 57 / 22; retain custom splitter widths.
+- Rename the observation panel to Events and indicate language-model readiness in the dialogue title.
+- Preserve source switching, camera settings and inference behavior.

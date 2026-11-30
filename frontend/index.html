@@ -1,5 +1,5 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vision Lab</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%2712%27 fill=%27%2329c774%27/%3E%3C/svg%3E"><link rel="stylesheet" href="style.css?v=0.0.24"></head><body>
-<header><div class="brand"><strong><span id="backend-health" role="img" data-state="offline" title="Backend: нет связи" aria-label="Backend: нет связи"></span> Vision Lab</strong><span class="version">v0.0.24 · LLMLab Research</span></div><div id="metrics" aria-label="Телеметрия">Подключение…</div></header>
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vision Lab</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Ccircle cx=%2716%27 cy=%2716%27 r=%2712%27 fill=%27%2329c774%27/%3E%3C/svg%3E"><link rel="stylesheet" href="style.css?v=0.0.25"></head><body>
+<header><div class="brand"><strong><span id="backend-health" role="img" data-state="offline" title="Backend: нет связи" aria-label="Backend: нет связи"></span> Vision Lab</strong><span class="version">v0.0.25 · LLMLab Research</span></div><div id="metrics" aria-label="Телеметрия">Подключение…</div></header>
 <main><aside id="settings-panels" class="settings-panels" aria-label="Настройки">
 <section class="settings-panel">
   <h2><button type="button" class="panel-toggle" id="settings-source-toggle" aria-expanded="true" aria-controls="settings-source"><span class="panel-arrow" aria-hidden="true"></span><span>Источник изображения</span><span id="source-indicator" class="settings-indicator" data-state="off">—</span></button></h2>
@@ -56,13 +56,13 @@
 <div class="splitter" id="split-right" role="separator" tabindex="0" aria-label="Ширина правой колонки" aria-orientation="vertical" title="Перетащите; двойной щелчок — сброс"></div>
 <aside class="right" id="right-panels" data-expanded="chat">
 <section id="observations-panel" class="observations-panel">
-  <h2><button type="button" class="panel-toggle" id="events-toggle" aria-expanded="false" aria-controls="events"><span class="panel-arrow" aria-hidden="true"></span><span>Наблюдения модели</span><span id="observations-live" class="panel-live" hidden>LIVE</span><span id="observations-unread" class="panel-count" hidden></span></button></h2>
+  <h2><button type="button" class="panel-toggle" id="events-toggle" aria-expanded="false" aria-controls="events"><span class="panel-arrow" aria-hidden="true"></span><span>События</span><span id="observations-live" class="panel-live" hidden>LIVE</span><span id="observations-unread" class="panel-count" hidden></span></button></h2>
   <div id="events" class="feed" aria-live="polite" hidden></div>
 </section>
 <section id="dialog-panel" class="dialog-panel">
-  <h2 class="dialog-toolbar"><button type="button" class="panel-toggle" id="chat-toggle" aria-expanded="true" aria-controls="chat"><span class="panel-arrow" aria-hidden="true"></span><span>Диалог с моделью</span></button><button type="button" id="chat-copy" class="toolbar-action" title="Копировать весь диалог" aria-label="Копировать весь диалог" disabled>⧉</button><button type="button" id="chat-bottom" class="toolbar-action" title="К последнему сообщению" aria-label="К последнему сообщению" disabled>↓</button><button type="button" id="chat-clear" class="toolbar-action" title="Очистить диалог и контекст" aria-label="Очистить диалог и контекст" disabled>🗑</button></h2>
+  <h2 class="dialog-toolbar"><button type="button" class="panel-toggle" id="chat-toggle" aria-expanded="true" aria-controls="chat"><span class="panel-arrow" aria-hidden="true"></span><span id="chat-title" data-state="off" title="Модель выключена или недоступна">Диалог с моделью</span></button><button type="button" id="chat-copy" class="toolbar-action" title="Копировать весь диалог" aria-label="Копировать весь диалог" disabled>⧉</button><button type="button" id="chat-bottom" class="toolbar-action" title="К последнему сообщению" aria-label="К последнему сообщению" disabled>↓</button><button type="button" id="chat-clear" class="toolbar-action" title="Очистить диалог и контекст" aria-label="Очистить диалог и контекст" disabled>🗑</button></h2>
   <div id="chat" class="feed" aria-live="polite"></div>
   <form id="question"><textarea id="text" rows="3" aria-label="Запрос к модели"></textarea><button>Отправить</button></form>
 </section>
 </aside></main>
-<div id="error" role="alert"></div><script src="app.js?v=0.0.24"></script></body></html>
+<div id="error" role="alert"></div><script src="app.js?v=0.0.25"></script></body></html>

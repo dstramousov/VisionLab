@@ -33,7 +33,7 @@ function updateUnreadBadge() {
   const badge = $('observations-unread');
   badge.hidden = unreadObservations === 0;
   badge.textContent = unreadObservations > 99 ? '99+' : String(unreadObservations);
-  badge.setAttribute('aria-label', `Новых наблюдений: ${unreadObservations}`);
+  badge.setAttribute('aria-label', `Новых событий: ${unreadObservations}`);
 }
 
 function selectPanel(panel, persist = true) {
@@ -308,6 +308,14 @@ function renderFocus(s) {
   $('video').hidden = showFocus && !!f;
   if (showFocus && f) $('live').textContent = 'КАДР ПОИСКА';
 }
+// Dialogue readiness follows the language engine, not the detector or accordion.
+function renderChatReadiness(s) {
+  const title = $('chat-title');
+  const ready = !!s?.model;
+  title.dataset.state = ready ? 'ready' : 'off';
+  title.title = ready ? 'Модель готова' : s?.model_active ? 'Модель загружается' : 'Модель выключена или недоступна';
+}
+
 // Use existing status fields; indicators never change engine or source state.
 function setSettingsIndicator(id, state, text, detail = text) {
   const indicator = $(`${id}-indicator`);
@@ -386,6 +394,7 @@ async function checkBackend() {
   } finally {
     clearTimeout(timeout);
     indicator.dataset.state = online?'online':'offline';
+    if (!online) renderChatReadiness(null);
     const message = online?'Backend: доступен':'Backend: нет связи';
     indicator.title = message;
     indicator.setAttribute('aria-label', message);
@@ -425,6 +434,7 @@ async function refresh() {
     $('photo-name').textContent=media?`${media.name} · ${media.size.join(' × ')} px · ${formatTime(media.duration)} · ${Number(media.fps.toFixed(2))} FPS · рабочий кадр ${media.working_size.join(' × ')} px`:s.static_image?(photoName||'Фотография загружена')+(s.photo_size?' · рабочий кадр '+s.photo_size.join(' × ')+' px':''):'Файл не загружен';
     $('source-title').textContent=media?'Видеофайл':workspaceMode==='photo'?'Фотография':'Видеопоток';
     renderSettingsIndicators(s);
+    renderChatReadiness(s);
     const spec=s.models.find(m=>m.id===$('model_id').value);
     $('model-info').textContent=spec?`${spec.engine} · ${spec.grounding?'поиск экспериментальный':'описание / вопросы'} · контекст ${spec.context}`:'';
     actionButton('detector-power',s.detector_active,'Включить детектор','Выключить детектор','detector-on','detector-off');
@@ -449,7 +459,7 @@ async function refresh() {
     renderCameraPreview(s);
     const events = await api('events');
     if (revision === dialogueRevision) renderEvents(events);
-  }catch(e){$('error').textContent=e.message;}finally{polling=false;}
+  }catch(e){renderChatReadiness(null);$('error').textContent=e.message;}finally{polling=false;}
 }
 for(const id of ['cam','model','auto','snapshot']) $(id).onclick=async()=>{try{$('error').textContent='';if(['camera-on','model-on','auto-on','snapshot'].includes($(id).dataset.action))await save();await api('control/'+$(id).dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('save').onclick=async()=>{try{await save();$('error').textContent='Настройки применены';}catch(e){$('error').textContent=e.message;}};

@@ -155,7 +155,7 @@ main [hidden] { display: none !important; }
 @media (min-width: 851px) {
   main { grid-template-columns: minmax(210px,var(--left-width,220px)) 7px minmax(280px,1fr) 7px minmax(240px,var(--right-width,300px)); gap: 3px; }
   /* Default fractions must share the same scale as the middle track. */
-  main:not(.custom-split) { grid-template-columns: minmax(210px,22fr) 7px minmax(280px,45fr) 7px minmax(240px,33fr); }
+  main:not(.custom-split) { grid-template-columns: minmax(210px,21fr) 7px minmax(280px,57fr) 7px minmax(240px,22fr); }
   .splitter { cursor: col-resize; background: #1e2936; border-radius: 4px; touch-action: none; }
   .splitter:hover, .splitter:focus-visible, .splitter.dragging { background: #6685a5; outline: none; }
   body.resizing { cursor: col-resize; user-select: none; }
@@ -213,3 +213,7 @@ header { justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
 #settings-detector .detector-actions {flex-wrap:wrap;}
 #motion-overlay {position:absolute;pointer-events:none;z-index:1;}
 #motion-overlay rect {fill:none;stroke:#ff9b55;stroke-dasharray:6 4;stroke-width:2;vector-effect:non-scaling-stroke;}
+
+/* Dialogue readiness is independent of the selected accordion panel. */
+#chat-title { color:var(--muted); }
+#chat-title[data-state="ready"] { color:var(--green); }

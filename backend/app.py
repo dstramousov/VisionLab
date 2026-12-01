@@ -31,7 +31,7 @@ from backend.grounding import parse_box
 from backend.visual_prompt import (MAX_CANDIDATES, MAX_TRACK_START_AGE, candidate_image,
                                    normalized_box, parse_selection, selection_prompt)
 from backend.dialog import (Command, context_messages, direct_question, guard_detection,
-                            guard_scope, parse_command, preserve_follow_intent,
+                            guard_scope, guard_subsystem, parse_command, preserve_follow_intent,
                             question_fallback, router_prompt, scope_command)
 from backend.models import MODELS, catalog
 from backend.llm_manager import LLMManager, DialogueJob
@@ -43,6 +43,7 @@ from backend.video import MAX_VIDEO_BYTES, VideoCommand, VideoPlayback
 from backend.multitracking import MultiTracker, gray_frame, overlap as box_iou
 from backend.motion import MotionCommand, MotionSensor, MotionSettings
 from backend import event_archive
+from backend.event_filter import unchanged_report
 from backend.event_archive import EvidenceFrame, MotionEvidence
 from backend.dispatcher import CountStabilizer, EventDispatcher, EventType, VisualEvent
 from backend.event_rules import MotionRule, RuleCommand
@@ -151,6 +152,7 @@ class Lab:
         self.settings = Settings(**raw)
         self.settings.prompt = model_prompt(self.settings.model_id)
         self.pending: dict[str, Any] | None = None
+        self.unchanged_suppressed = 0
         self.view_revision = 0
         self.requested_view = "live"
         self.orientation_epoch = 0
@@ -221,6 +223,7 @@ class Lab:
         self.auto = False
         self.busy = False
         self.llm = LLMManager(API)
+        self.last_command_route: dict[str, Any] | None = None
         self.error = ''
         self.duration = 0.0
         self.events: list[dict[str, Any]] = []
@@ -1077,23 +1080,27 @@ class Lab:
         excluded = matches[-1][1]
         return [item for index, item in enumerate(tracks) if index != excluded]
 
+    def request_camera_stop(self) -> None:
+        """Signal source shutdown under the lock without joining capture."""
+        self.close_video()
+        self.auto = False
+        self.detector_auto = None
+        self.static_image = False
+        self.disarm_rule("Остановлен: камера выключена")
+        self.manual_detection = None
+        self.camera_stop.set()
+        self.orientation_epoch += 1
+        self.motion.enabled = False
+        self.reset_motion()
+        self.clear_detection()
+        self.focus = None
+        self.focus_frame = None
+        self.reset_tracking()
+        self.frame = None
+
     def camera_off(self) -> None:
         with self.lock:
-            self.close_video()
-            self.auto = False
-            self.detector_auto = None
-            self.static_image = False
-            self.disarm_rule("Остановлен: камера выключена")
-            self.manual_detection = None
-            self.camera_stop.set()
-            self.orientation_epoch += 1
-            self.motion.enabled = False
-            self.reset_motion()
-            self.clear_detection()
-            self.focus = None
-            self.focus_frame = None
-            self.reset_tracking()
-            self.frame = None
+            self.request_camera_stop()
         if self.camera_thread:
             self.camera_thread.join(timeout=2)
         with self.lock:
@@ -1533,6 +1540,8 @@ class Lab:
                 self.tokens_per_second = speed
                 if event['kind'] == 'question':
                     self.append_event(event)
+                elif kind == 'auto' and finish == 'stop' and unchanged_report(answer):
+                    self.unchanged_suppressed += 1
                 else:
                     self.publish_event(EventType.ANALYSIS_COMPLETED, event, epoch)
                 self.pending = None
@@ -1917,6 +1926,102 @@ class Lab:
             self.detector_auto = schedule
         self.detector_next = 0.0
 
+    def control_state(self) -> dict[str, Any]:
+        """Return authoritative control state without frames or resource probes."""
+        return {
+            'source': ('photo' if self.static_image else 'video' if self.video_file else
+                       'camera' if self.frame else 'none'),
+            'source_ready': self.frame is not None,
+            'video_playing': bool(self.video_file and self.video_file.playing),
+            'model_id': self.settings.model_id,
+            'model_loaded': bool(self.process and self.process.poll() is None),
+            'motion_enabled': self.motion.enabled,
+            'detector_loaded': bool(self.detector_process and self.detector_process.poll() is None),
+            'detector_running': self.detector_auto is not None or self.rule.schedule is not None,
+            'detector_mode': ('continuous' if self.detector_auto is not None else
+                              'event' if self.rule.schedule is not None else 'off'),
+            'detector_classes': list(self.configured_detection().request.classes),
+            'tracking': self.tracking,
+            'group_tracking_enabled': self.multi_tracking_enabled,
+            'attention_mode': self.attention_mode,
+            'auto': self.auto,
+            'event_rule_enabled': self.rule.schedule is not None,
+            'event_analysis_enabled': self.scene_rule_enabled,
+        }
+
+    def describe_control_state(self) -> str:
+        """Format backend state instead of asking the model to invent it."""
+        state = self.control_state()
+        def on(value: bool) -> str:
+            return 'вкл.' if value else 'выкл.'
+        source = {'none': 'нет', 'photo': 'фото', 'video': 'видео', 'camera': 'камера'}[state['source']]
+        mode = {'continuous': 'непрерывная', 'event': 'по событию Motion', 'off': 'выключена'}[state['detector_mode']]
+        classes = ', '.join(state['detector_classes'])
+        return (f'Источник: {source}. Модель {state["model_id"]}: {"запущена" if state["model_loaded"] else "выключена"}. '
+                f'Motion (OpenCV): {on(state["motion_enabled"])}. YOLOE: модель {"загружена" if state["detector_loaded"] else "выключена"}, детекция {mode}; '
+                f'настроенные классы: {classes}. '
+                f'Tracking: групповой режим {on(state["group_tracking_enabled"])}, '
+                f'направленное сопровождение {on(state["tracking"])}. '
+                f'Автоанализ Qwen: {on(state["auto"])}. Правило Motion → YOLOE: '
+                f'{on(state["event_rule_enabled"])}. Событийный анализ: {on(state["event_analysis_enabled"])}.')
+
+    def configure_motion(self, value: MotionCommand) -> None:
+        """Apply the same independent motion control from UI and dialogue."""
+        if value.enabled and (self.static_image or not self.frame):
+            raise RuntimeError('Для Motion нужен видеофайл или камера')
+        if not value.enabled or self.rule.schedule is not None:
+            self.disarm_rule('Остановлен: настройки Motion изменены')
+        self.motion.settings = MotionSettings(**value.model_dump(exclude={'enabled'}))
+        self.motion.enabled = value.enabled
+        self.reset_motion(self.orientation_epoch)
+        self.live_revision += 1
+
+    def set_motion_enabled(self, enabled: bool) -> None:
+        """Toggle Motion without altering its thresholds or an unchanged rule."""
+        if self.motion.enabled != enabled:
+            self.configure_motion(MotionCommand(enabled=enabled, **self.motion.settings.model_dump()))
+
+    def set_group_tracking(self, enabled: bool) -> None:
+        """Switch optical flow without loading a detector or changing its classes."""
+        if self.multi_tracking_enabled != enabled:
+            self.multi_tracking_enabled = enabled
+            self.multi_tracker.reset()
+            self.live_revision += 1
+
+    def stop_observation(self) -> None:
+        """Stop analyzers and invalidate pending results, leaving engines resident."""
+        self.execute_local(LocalCommand('stop'))
+        self.auto = False
+        self.cancel_scene_analysis()
+        self.visual_pending = None
+        self.reset_tracking()
+        self.focus = self.focus_frame = None
+        self.set_group_tracking(False)
+        self.set_motion_enabled(False)
+        self.requested_view = 'live'
+        self.view_revision += 1
+        self.live_revision += 1
+
+    def configure_rule(self, value: RuleCommand) -> None:
+        """Arm only the existing Motion-to-YOLOE rule, never other engines."""
+        if not value.enabled:
+            self.disarm_rule()
+            return
+        if (value.schedule is None or not self.frame or self.static_image or
+                not self.motion.enabled or not self.detector_ready()):
+            raise RuntimeError('Включите Motion и YOLOE, укажите классы и откройте видео или камеру')
+        if self.rule.schedule is not None:
+            raise RuntimeError('Сначала выключите Auto')
+        if self.detector_auto or self.detector_busy:
+            raise RuntimeError('Остановите ручную автодетекцию и дождитесь запроса')
+        self.clear_detection()
+        self.remember_detector_config(value.schedule)
+        self.rule.arm(value.schedule, self.orientation_epoch, value.quiet_seconds, self.motion.active)
+        self.cancel_scene_analysis()
+        self.scene_rule_enabled = value.analyze_changes
+        self.scene_rule_cooldown = value.analysis_cooldown
+        self.rule_event('Motion → YOLOE: правило включено')
+
     def execute_local(self, command: LocalCommand) -> str:
         """Execute an explicit local command under the Lab state lock."""
         schedule = self.configured_detection()
@@ -2047,9 +2152,7 @@ class Lab:
                 self.busy = False
                 self.pending = None
                 return
-            context = {'focus': self.focus, 'tracking': self.tracking, 'auto': self.auto,
-                       'attention_mode': self.attention_mode, 'detector_classes': self.configured_detection().request.classes,
-                       'detector_running': self.detector_auto is not None or self.rule.schedule is not None}
+            context = {**self.control_state(), 'focus': self.focus}
             messages = [{'role': 'system', 'content': prompt},
                         *context_messages(self.events),
                         {'role': 'user', 'content': json.dumps({'state': context, 'request': text}, ensure_ascii=False)}]
@@ -2063,6 +2166,8 @@ class Lab:
         """Classify the prompt and dispatch only a validated operation."""
         start = time.monotonic()
         handed_off = False
+        proposed_action = None
+        selected_action = None
         if model_revision is None:
             model_revision = self.model_revision
         try:
@@ -2085,7 +2190,10 @@ class Lab:
                         raise ValueError('Маршрутизация: достигнут лимит генерации')
                     raise ValueError(f'Маршрутизация не завершена ({finish})')
                 answer, _ = split_reasoning(choice['message'].get('content') or '', '')
-                command = guard_detection(guard_scope(preserve_follow_intent(parse_command(answer), text), text), text)
+                proposed = parse_command(answer)
+                proposed_action = proposed.action
+                command = guard_detection(guard_scope(preserve_follow_intent(guard_subsystem(proposed, text), text), text), text)
+                LOG.info('Command routing: proposed=%s selected=%s', proposed.action, command.action)
                 if command.action in ('find', 'track'):
                     raise ValueError('Для направленного поиска требуется класс YOLOE')
             except ValueError:
@@ -2094,6 +2202,7 @@ class Lab:
                 # Never repair or execute the rejected command. Use the original question.
                 LOG.warning('Invalid route for visual question; using read-only inference')
                 command = Command(action='ask')
+            selected_action = command.action
             with self.lock:
                 if (epochs != (self.orientation_epoch, self.track_epoch) or model_revision != self.model_revision
                         or not self.ready()):
@@ -2110,12 +2219,16 @@ class Lab:
                 handed_off = result is None
                 if not handed_off:
                     self.dialog_event(text, stamp, result, start)
+                self.last_command_route = {'proposed': proposed_action, 'selected': selected_action,
+                                           'outcome': 'handed_off' if handed_off else 'completed'}
+                LOG.info('Command dispatch: action=%s handed_off=%s', command.action, handed_off)
         except Exception as exc:
             if isinstance(exc, (ValueError, RuntimeError)):
                 LOG.warning('Dialogue routing rejected: %s', type(exc).__name__)
             else:
                 LOG.exception('Dialogue routing failed')
             with self.lock:
+                self.last_command_route = {'proposed': proposed_action, 'selected': selected_action, 'outcome': 'rejected'}
                 message = ('Модель вернула некорректную команду. Уточните запрос.'
                            if isinstance(exc, ValueError) and hasattr(exc, 'errors') else str(exc))
                 self.dialog_event(text, stamp, 'Команда не выполнена: ' + message, start)
@@ -2125,7 +2238,8 @@ class Lab:
                     self.busy = False
                     self.pending = None
 
-    def dialog_event(self, text: str, stamp: str, answer: str, start: float, *, local: bool = False) -> None:
+    def dialog_event(self, text: str, stamp: str, answer: str, start: float, *, local: bool = False,
+                     model_id: str | None = None, speed: float | None = None) -> None:
         """Record a confirmed command result in dialogue history."""
         elapsed = time.monotonic() - start
         if not local:
@@ -2134,6 +2248,8 @@ class Lab:
                  'answer': answer, 'seconds': round(elapsed, 2), 'reasoning': ''}
         if local:
             event['executor'] = 'local'
+        if model_id is not None:
+            event.update(model_id=model_id, tokens_per_second=speed)
         self.append_event(event)
         if self.settings.save_observations:
             try:
@@ -2146,6 +2262,64 @@ class Lab:
     def execute_dialog(self, command: Command, text: str) -> str | None:
         """Dispatch an allowlisted command while holding the state lock."""
         action = command.action
+        if action == 'system_status':
+            return self.describe_control_state()
+        if action == 'capabilities':
+            return ('VisionLab — локальная мультимодальная система. Qwen понимает команды, '
+                    'отвечает на вопросы и анализирует кадры по запросу. YOLOE ищет объекты '
+                    'заданных классов, Motion (OpenCV) обнаруживает движение, Tracking '
+                    'сопровождает объекты. Можно управлять камерой, анализаторами и правилом '
+                    'Motion → YOLOE, спрашивать состояние системы. Модель не видит кадр '
+                    'в текстовом режиме; для анализа запросите описание сцены.')
+        if action in ('motion_on', 'motion_off', 'motion_only'):
+            if action != 'motion_off' and (not self.frame or self.static_image or
+                                           (self.video_file and not self.video_file.playing)):
+                raise RuntimeError('Для Motion нужна камера или воспроизводимое видео')
+            if action == 'motion_only':
+                self.stop_observation()
+                self.set_motion_enabled(True)
+                return 'Motion (OpenCV) включён. Остальные анализаторы остановлены; модели остаются загруженными.'
+            self.set_motion_enabled(action == 'motion_on')
+            return 'Motion (OpenCV): ' + ('включён.' if action == 'motion_on' else 'выключен.')
+        if action == 'observation_stop':
+            self.stop_observation()
+            return 'Наблюдение остановлено. Камера и загруженные модели остаются доступными.'
+        if action == 'camera_on':
+            if self.static_image or self.video_file is not None:
+                raise RuntimeError('Закройте файл перед запуском камеры')
+            if self.camera_thread and self.camera_thread.is_alive() and self.camera_stop.is_set():
+                raise RuntimeError('Дождитесь остановки камеры')
+            # The router owns the LLM slot; camera_on rejects unrelated busy work.
+            self.busy = False
+            self.camera_on()
+            return 'Запуск камеры запрошен.'
+        if action == 'camera_off':
+            if self.static_image or self.video_file is not None:
+                raise RuntimeError('Сейчас открыт файл, а не камера')
+            self.request_camera_stop()
+            return 'Остановка камеры запрошена. Модели остаются загруженными.'
+        if action in ('tracking_on', 'tracking_off'):
+            enabled = action == 'tracking_on'
+            self.set_group_tracking(enabled)
+            if not enabled:
+                self.reset_tracking()
+                self.focus = self.focus_frame = None
+                self.requested_view = 'live'
+                self.view_revision += 1
+                self.live_revision += 1
+            elif self.attention_mode == 'NONE':
+                self.attention_mode = 'ALL'
+                self.live_revision += 1
+            return ('Tracking: групповой режим разрешён; нужна активная детекция.' if enabled else
+                    'Tracking: сопровождение остановлено; режим детекции не изменён.')
+        if action in ('rule_on', 'rule_off'):
+            if action == 'rule_on' and self.rule.schedule is not None:
+                return 'Правило Motion → YOLOE уже включено.'
+            if action == 'rule_on' and self.video_file and not self.video_file.playing:
+                raise RuntimeError('Для правила нужно воспроизводимое видео')
+            self.configure_rule(RuleCommand(enabled=action == 'rule_on',
+                                            schedule=self.configured_detection()))
+            return 'Правило Motion → YOLOE: ' + ('включено.' if action == 'rule_on' else 'выключено.')
         if action == 'dialogue':
             history = context_messages(self.events)
             threading.Thread(target=self.infer_dialogue, args=(text, history, self.model_revision), daemon=True).start()
@@ -2230,25 +2404,32 @@ class Lab:
         """Answer a nonvisual question with no camera payload or command execution."""
         start = time.monotonic()
         stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
+        model_id = None
+        speed = None
         try:
             response = self.llm.complete('dialogue', {
-                'messages': [{'role': 'system', 'content': 'You are VisionLab, a local assistant. Reply in the user language. Do not claim to see a frame or execute commands in this role.'},
+                'messages': [{'role': 'system', 'content': 'You are VisionLab, a local multimodal assistant based on Qwen. You can analyze camera images in a separate visual role, and route commands to Motion (OpenCV), YOLOE and tracking via validated backend operations. In this text-only request no image is provided: do not claim to see a frame or execute commands. Reply in the user language.'},
                              *history, {'role': 'user', 'content': text}],
                 'max_tokens': 256, 'temperature': 0.4, 'stream': False,
                 'chat_template_kwargs': {'enable_thinking': False}}, timeout=(10, 90))
             response.raise_for_status()
-            choice = response.json()['choices'][0]
+            packet = response.json()
+            choice = packet['choices'][0]
             if choice.get('finish_reason') != 'stop':
                 raise ValueError('Незавершённый ответ диалога')
             answer, _ = split_reasoning(choice['message'].get('content') or '', '')
             if not answer.strip():
                 raise ValueError('Пустой ответ диалога')
+            model_id = 'qwen'
+            speed = (packet.get('timings') or {}).get('predicted_per_second')
         except Exception as exc:
             answer = 'Ответ не получен: ' + str(exc)
         finally:
             with self.lock:
                 if model_revision == self.model_revision:
-                    self.dialog_event(text, stamp, answer, start)
+                    self.dialog_event(text, stamp, answer, start, model_id=model_id, speed=speed)
+                    if model_id is not None:
+                        self.tokens_per_second = speed
                 self.busy = False
                 self.pending = None
 
@@ -2366,7 +2547,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.43', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.47', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -2419,7 +2600,7 @@ def status() -> dict[str, Any]:
                                 'focus_update_ms': round(lab.focus_update_ms, 2),
                                 'multi_update_ms': round(lab.multi_update_ms, 2) if tracker_current else None,
                                 'focus_age_seconds': round(time.monotonic()-lab.focus_sample_at, 3) if lab.focus_sample_at and lab.tracking else None}
-        return {'startup': profile_status(), 'llm': {**lab.llm.packet(), 'state': llm_state}, 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_config': lab.configured_detection().model_dump(), 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': model_ready, 'model_active': model_active, 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
+        return {'startup': profile_status(), 'llm': {**lab.llm.packet(), 'state': llm_state, 'last_route': lab.last_command_route}, 'unchanged_suppressed': lab.unchanged_suppressed, 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_config': lab.configured_detection().model_dump(), 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': model_ready, 'model_active': model_active, 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
 
 
 @app.post('/api/settings')
@@ -2591,14 +2772,10 @@ def clear_detection() -> dict[str, bool]:
 def motion_control(value: MotionCommand) -> dict[str, bool]:
     """Configure an independent motion sensor for a temporal source."""
     with lab.lock:
-        if value.enabled and (lab.static_image or not lab.frame):
-            raise HTTPException(409, 'Для Motion нужен видеофайл или камера')
-        if not value.enabled or lab.rule.schedule is not None:
-            lab.disarm_rule("Остановлен: настройки Motion изменены")
-        lab.motion.settings = MotionSettings(**value.model_dump(exclude={'enabled'}))
-        lab.motion.enabled = value.enabled
-        lab.reset_motion(lab.orientation_epoch)
-        lab.live_revision += 1
+        try:
+            lab.configure_motion(value)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
     return {'ok': True}
 
 
@@ -2606,22 +2783,10 @@ def motion_control(value: MotionCommand) -> dict[str, bool]:
 def motion_rule(value: RuleCommand) -> dict[str, bool]:
     """Arm the first event rule; never load engines or enable Motion implicitly."""
     with lab.lock:
-        if not value.enabled:
-            lab.disarm_rule()
-            return {'ok': True}
-        if value.schedule is None or not lab.frame or lab.static_image or not lab.motion.enabled or not lab.detector_ready():
-            raise HTTPException(409, 'Включите Motion и YOLOE, укажите классы и откройте видео или камеру')
-        if lab.rule.schedule is not None:
-            raise HTTPException(409, 'Сначала выключите Auto')
-        if lab.detector_auto or lab.detector_busy:
-            raise HTTPException(409, 'Остановите ручную автодетекцию и дождитесь запроса')
-        lab.clear_detection()
-        lab.remember_detector_config(value.schedule)
-        lab.rule.arm(value.schedule, lab.orientation_epoch, value.quiet_seconds, lab.motion.active)
-        lab.cancel_scene_analysis()
-        lab.scene_rule_enabled = value.analyze_changes
-        lab.scene_rule_cooldown = value.analysis_cooldown
-        lab.rule_event('Motion → YOLOE: правило включено')
+        try:
+            lab.configure_rule(value)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
     return {'ok': True}
 
 
@@ -2629,10 +2794,7 @@ def motion_rule(value: RuleCommand) -> dict[str, bool]:
 def multi_tracking_control(enabled: bool) -> dict[str, bool]:
     """Switch intermediate optical flow without changing the detector engine."""
     with lab.lock:
-        if lab.multi_tracking_enabled != enabled:
-            lab.multi_tracking_enabled = enabled
-            lab.multi_tracker.reset()
-            lab.live_revision += 1
+        lab.set_group_tracking(enabled)
     return {'ok': True}
 
 
@@ -2785,7 +2947,8 @@ def clear_dialog() -> dict[str, bool]:
 @app.get('/api/events')
 def events() -> list[dict[str, Any]]:
     with lab.lock:
-        return list(lab.events) + ([dict(lab.pending)] if lab.pending else [])
+        return list(lab.events) + ([dict(lab.pending)]
+                                   if lab.pending and lab.pending.get('kind') != 'auto' else [])
 
 
 @app.post('/api/events/clear')

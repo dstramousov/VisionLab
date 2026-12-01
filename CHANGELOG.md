@@ -260,3 +260,29 @@
 - Route unknown object names and compound detector commands through Qwen; validate class changes before applying them atomically.
 - Separate text conversation from visual questions; fail closed on invalid JSON, stale jobs and known negation errors.
 - Expose language task role and queue length in /api/status; retain previous startup preferences and UI.
+
+## v0.0.44
+
+- Add explicit Motion/OpenCV controls and exclusive motion observation; keep Qwen and YOLOE loaded.
+- Expose actual subsystem state and capability descriptions to the semantic router.
+- Separate camera, tracking, detector, periodic analysis and motion-triggered rule controls; reuse backend operations from the UI.
+- Clarify ambiguous bare toggles and guard explicit Motion requests against cross-engine misrouting. Log proposed and selected actions.
+- Preserve the author-maintained README and the existing UI layout.
+
+## v0.0.45
+
+- Compact language model settings with an explicit OFF / loading / IDLE / BUSY indicator and collapsed advanced controls.
+- Group YOLOE overlay options under Visualization; label the existing stop-and-clear action explicitly, including its dispatcher side effect.
+- Preserve all engine controls, settings semantics, workspace layout and author-maintained README.
+
+## v0.0.46
+
+- Move the existing periodic analysis switch from Debug to the video toolbar as Qwen Auto; retain its settings in Debug.
+- Distinguish Tracking and Dispatcher from Qwen Auto; show backend-derived mode and activity indicators, including idle, busy, detector errors and unavailable status.
+- Preserve manual controls, engine behavior, upper toolbar and author-maintained README.
+
+## v0.0.47
+
+- Refine dialogue and event feed: safe basic Markdown, short timestamps with full timestamps in tooltips, source filters, follow control and optional resizable two-pane view.
+- Hide completed periodic reports that explicitly report no changes; retain raw saved observations in the archive and expose a session counter in Debug. No inference scheduling changes.
+- Preserve upper toolbar and author-maintained README.

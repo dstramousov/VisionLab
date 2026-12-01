@@ -15,7 +15,10 @@ class Command(BaseModel):
                     'auto_off', 'options', 'search_view', 'live_view', 'clarify',
                     'select_find', 'select_track', 'follow_focus', 'notify_loss',
                     'track_all', 'track_except', 'track_none', 'dialogue',
-                    'update_detection', 'set_detection', 'search_detection', 'detection_on', 'detection_off']
+                    'update_detection', 'set_detection', 'search_detection', 'detection_on', 'detection_off',
+                    'motion_on', 'motion_off', 'motion_only', 'observation_stop',
+                    'system_status', 'capabilities', 'camera_on', 'camera_off',
+                    'tracking_on', 'tracking_off', 'rule_on', 'rule_off']
     target: str = Field(default='', max_length=1000)
     object_class: str = Field(default='', max_length=80)
     trajectory: bool | None = None
@@ -209,4 +212,66 @@ def guard_detection(command: Command, text: str) -> Command:
     if negated_remove.search(normalized):
         if command.action != 'update_detection' or command.remove:
             return Command(action='clarify', message='Уточните, какие объекты нужно именно удалить из поиска.')
+    return command
+
+
+def guard_subsystem(command: Command, text: str) -> Command:
+    """Fail closed on explicit subsystem conflicts and ambiguous bare toggles.
+
+    This is a narrow safety guard, not a general semantic parser. Exact motion
+    controls can be recovered even if the model picked the wrong action.
+    """
+    normalized = ' '.join(text.casefold().replace('ё', 'е').strip(' .!?').split())
+    if normalized in {'выключи', 'включи', 'останови', 'запусти',
+                      'вимкни', 'увімкни', 'stop', 'start', 'enable', 'disable'}:
+        return Command(action='clarify', message='Уточните, какую подсистему нужно включить или выключить.')
+    # Only recover a single, explicit motion toggle, not an arbitrary compound request.
+    match = re.fullmatch(
+        r'(включи|запусти|выключи|останови|увімкни|вимкни|enable|disable|start|stop) '
+        r'(только |лише |only )?'
+        r'(?:автодетекцию движения|автоопределение движения|детектор движения(?: opencv)?|'
+        r'обнаружение движения|определение движения|motion(?: движения)?|opencv|движение|'
+        r'детектор руху(?: opencv)?|виявлення руху|рух|motion detection|motion detector)'
+        r'(?: в кадре| у кадрі)?', normalized)
+    if match:
+        positive = match[1] in {'включи', 'запусти', 'увімкни', 'enable', 'start'}
+        action = 'motion_only' if positive and match[2] else 'motion_on' if positive else 'motion_off'
+        if not positive and match[2]:
+            action = 'motion_off'
+        return Command(action=action)
+    if normalized in {'следи за движением', 'следи за движением, обнаруживай изменения в кадре',
+                      'стеж за рухом', 'watch for motion', 'detect motion', 'detect movement',
+                      'обнаруживай движение', 'виявляй рух', 'detect motion in frame'}:
+        return Command(action='motion_on')
+    if normalized in {'какие подсистемы включены', 'какие объекты ты сейчас ищешь',
+                      'какие объекты ты ищешь', 'какие предметы ты сейчас ищешь',
+                      'что у тебя сейчас включено', 'какие подсистемы у тебя сейчас включены и какие объекты ты ищешь',
+                      'system status', 'what are you looking for'}:
+        return Command(action='system_status')
+    if normalized in {'что ты умеешь', 'привет, что ты умеешь', 'привет! что ты умеешь',
+                      'what can you do', 'що ти вмієш'}:
+        return Command(action='capabilities')
+    # A broader motion request is still routed by the model; reject conflicting
+    # control actions rather than guessing how a compound command should execute.
+    motion_target = re.search(r'\b(?:motion|opencv|движени\w*|руху|рух|movement)\b', normalized)
+    toggle = re.match(r'^(?:пожалуйста[ ,]+)?(?:включ\w*|выключ\w*|запус\w*|останов\w*|'
+                      r'увімк\w*|вимк\w*|enable|disable|start|stop)\b', normalized)
+    mutating = {'motion_on', 'motion_off', 'motion_only', 'camera_on', 'camera_off',
+                'tracking_on', 'tracking_off', 'rule_on', 'rule_off', 'auto_on', 'auto_off',
+                'detection_on', 'detection_off', 'observation_stop', 'search_detection',
+                'set_detection', 'update_detection', 'track_all', 'track_none', 'clear'}
+    if motion_target and toggle and command.action in mutating - {'motion_on', 'motion_off', 'motion_only', 'rule_on', 'rule_off'}:
+        return Command(action='clarify', message='Уточните, нужно ли управлять Motion (OpenCV) или другой подсистемой.')
+    # Exclusive/global actions have wider effects than a single sensor toggle.
+    if command.action == 'motion_only' and (not motion_target or not re.search(
+            r'\b(?:только|лишь|лише|тільки|only|solely)\b', normalized)):
+        return Command(action='clarify', message='Уточните, нужно ли оставить только Motion и остановить другие анализаторы.')
+    if command.action == 'observation_stop' and not re.search(
+            r'\b(?:все|всю|всех|всього|усі|всі|all|everything)\b', normalized):
+        return Command(action='clarify', message='Уточните, нужно ли остановить все анализаторы или одну подсистему.')
+    if command.action in {'motion_on', 'motion_off', 'motion_only', 'camera_on', 'camera_off',
+                          'tracking_on', 'tracking_off', 'rule_on', 'rule_off',
+                          'auto_on', 'auto_off', 'detection_on', 'detection_off', 'observation_stop'} and re.search(
+            r"\b(?:не\s+(?:включ\w*|выключ\w*|запус\w*|останов\w*|увімк\w*|вимк\w*)|don't|do not|never)\b", normalized):
+        return Command(action='clarify', message='Уточните, нужно ли менять состояние подсистемы.')
     return command

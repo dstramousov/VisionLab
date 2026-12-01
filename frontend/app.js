@@ -74,11 +74,21 @@ let unreadObservations = 0;
 let previousObservations = null;
 let expandedChatScroll = null;
 let eventsFollow = true, eventsScrollTop = 0;
+const observationsVisible = () => expandedPanel !== 'chat';
+let followEnabled = true;
+let selectedEventSource = 'all';
+function visibleEvent(event) {
+  if (event.kind === 'question') return false;
+  const source = eventSource(event);
+  return selectedEventSource === 'all' || (selectedEventSource === 'model'
+    ? !['YOLOE', 'Motion', 'Tracking', 'Dispatcher', 'System'].includes(source)
+    : source === selectedEventSource);
+}
 const eventsAtEnd = pane => pane.scrollHeight - pane.scrollTop - pane.clientHeight < 4;
 $('events').addEventListener('scroll', () => {
-  if (expandedPanel !== 'events' || $('events').hidden) return;
+  if (!observationsVisible() || $('events').hidden) return;
   eventsScrollTop = $('events').scrollTop;
-  eventsFollow = eventsAtEnd($('events'));
+  eventsFollow = followEnabled && eventsAtEnd($('events'));
   if (eventsFollow && !document.hidden) { unreadObservations = 0; updateUnreadBadge(); }
 });
 
@@ -91,7 +101,7 @@ function updateUnreadBadge() {
 }
 
 function selectPanel(panel, persist = true) {
-  if (panel !== 'chat' && panel !== 'events') return;
+  if (!['chat', 'events', 'both'].includes(panel)) return;
   const chat = $('chat');
   const changed = panel !== expandedPanel;
   if (changed && expandedPanel === 'chat') {
@@ -102,10 +112,13 @@ function selectPanel(panel, persist = true) {
   }
   expandedPanel = panel;
   $('right-panels').dataset.expanded = panel;
-  $('events-toggle').setAttribute('aria-expanded', String(panel === 'events'));
-  $('chat-toggle').setAttribute('aria-expanded', String(panel === 'chat'));
-  $('events').hidden = panel !== 'events';
-  if (panel === 'events') {
+  $('events-toggle').setAttribute('aria-expanded', String(panel !== 'chat'));
+  $('chat-toggle').setAttribute('aria-expanded', String(panel !== 'events'));
+  $('events').hidden = panel === 'chat';
+  $('event-options').hidden = panel === 'chat';
+  $('right-divider').hidden = panel !== 'both';
+  $('right-split-mode').setAttribute('aria-pressed', String(panel === 'both'));
+  if (panel !== 'chat') {
     if (eventsFollow && !document.hidden) unreadObservations = 0;
     $('events').scrollTop = eventsFollow ? $('events').scrollHeight : eventsScrollTop;
     if (changed) chat.scrollTop = chat.scrollHeight;
@@ -121,10 +134,40 @@ function selectPanel(panel, persist = true) {
 function initializePanels() {
   let saved = 'chat';
   try { saved = localStorage.getItem(panelStorageKey) || 'chat'; } catch (_) { /* Use default. */ }
-  selectPanel(saved === 'events' ? 'events' : 'chat', false);
+  selectPanel(['events','both'].includes(saved) ? saved : 'chat', false);
   $('events-toggle').onclick = () => selectPanel('events');
   $('chat-toggle').onclick = () => selectPanel('chat');
+  $('right-split-mode').onclick = () => selectPanel(expandedPanel === 'both' ? 'chat' : 'both');
 }
+
+// Optional simultaneous view; existing compact accordion remains the default.
+function resizeEventPane(height) {
+  const column = $('right-panels');
+  const total = column.clientHeight;
+  if (window.innerWidth <= 850 || total < 260) return;
+  const limit = Math.max(85, total - 190);
+  const value = Math.max(85, Math.min(limit, height));
+  column.style.setProperty('--events-height', `${100 * value / total}%`);
+  $('right-divider').setAttribute('aria-valuenow', String(Math.round(100 * value / total)));
+}
+const rightDivider = $('right-divider');
+rightDivider.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  rightDivider.setPointerCapture(e.pointerId);
+});
+rightDivider.addEventListener('pointermove', e => {
+  if (rightDivider.hasPointerCapture(e.pointerId)) {
+    resizeEventPane(e.clientY - $('right-panels').getBoundingClientRect().top);
+  }
+});
+rightDivider.addEventListener('keydown', e => {
+  if (!['ArrowUp','ArrowDown'].includes(e.key)) return;
+  e.preventDefault();
+  resizeEventPane($('observations-panel').clientHeight + (e.key === 'ArrowUp' ? -24 : 24));
+});
+rightDivider.addEventListener('dblclick', () => $('right-panels').style.removeProperty('--events-height'));
+
 
 // Settings sections are independent; keep unsaved controls mounted.
 const settingsPanelKey = 'visionlab.settings-panels';
@@ -164,9 +207,56 @@ function followNewQuestion() {
   if (expandedPanel === 'events') expandedChatScroll = {top: 0, follow: true};
 }
 
-function messageBubble(role, text, pending = false) {
+// Render a small, safe Markdown subset using text nodes only.
+function appendInlineMarkdown(parent, text) {
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+  let offset = 0;
+  for (const match of text.matchAll(pattern)) {
+    parent.append(document.createTextNode(text.slice(offset, match.index)));
+    const token = match[0];
+    const length = token.startsWith('**') ? 2 : 1;
+    const node = document.createElement(token[0] === '`' ? 'code' : length === 2 ? 'strong' : 'em');
+    node.textContent = token.slice(length, -length);
+    parent.append(node);
+    offset = match.index + token.length;
+  }
+  parent.append(document.createTextNode(text.slice(offset)));
+}
+function appendMarkdown(parent, text) {
+  let list = null, code = null;
+  for (const line of text.split('\n')) {
+    if (/^\s*```/.test(line)) {
+      list = null;
+      if (code) { code = null; continue; }
+      const pre = document.createElement('pre');
+      code = document.createElement('code');
+      pre.append(code); parent.append(pre); continue;
+    }
+    if (code) { code.append(document.createTextNode(line + '\n')); continue; }
+    const item = line.match(/^\s*([-*+] |\d+\. )(.*)$/);
+    if (item) {
+      const type = /^\d/.test(item[1]) ? 'ol' : 'ul';
+      if (!list || list.tagName.toLowerCase() !== type) {
+        list = document.createElement(type); parent.append(list);
+      }
+      const li = document.createElement('li'); appendInlineMarkdown(li, item[2]); list.append(li);
+      continue;
+    }
+    list = null;
+    const heading = line.match(/^#{1,6}\s+(.+)$/);
+    const paragraph = document.createElement('p');
+    if (heading) {
+      const strong = document.createElement('strong'); appendInlineMarkdown(strong, heading[1]); paragraph.append(strong);
+    } else appendInlineMarkdown(paragraph, line);
+    parent.append(paragraph);
+  }
+}
+
+function messageBubble(role, text, pending = false, event = null) {
   const bubble = document.createElement('div');
   bubble.className = `message message-${role}`;
+  const system = role === 'model' && !pending && !event?.model_id;
+  if (system) bubble.classList.add('message-system');
   const head = document.createElement('div');
   head.className = 'message-head';
   const copy = document.createElement('button');
@@ -178,7 +268,7 @@ function messageBubble(role, text, pending = false) {
   copy.textContent = '⧉';
   copy.disabled = !text;
   const name = document.createElement('span');
-  name.textContent = role === 'user' ? 'Вы' : 'VisionLab';
+  name.textContent = role === 'user' ? 'Вы' : pending ? 'VisionLab · обработка' : system ? 'VisionLab · система' : eventSource(event);
   const feedback = document.createElement('span');
   feedback.className = 'copy-feedback';
   feedback.setAttribute('role', 'status');
@@ -201,7 +291,8 @@ function messageBubble(role, text, pending = false) {
   head.append(copy, name, feedback);
   const body = document.createElement('div');
   body.className = 'message-text';
-  body.textContent = text || (pending ? 'Анализируется…' : '');
+  if (role === 'model' && !system && !pending && text) appendMarkdown(body, text);
+  else body.textContent = text || (pending ? 'Анализируется…' : '');
   bubble.append(head, body);
   return bubble;
 }
@@ -219,7 +310,10 @@ function appendReasoning(parent, e, key, opened) {
 
 function eventStamp(e) {
   const stamp = document.createElement('small');
-  stamp.textContent = `${e.captured} · ${e.seconds} сек.`;
+  const captured = String(e.captured || '');
+  stamp.title = captured;
+  const clock = captured.match(/T(\d{2}:\d{2}:\d{2})/);
+  stamp.textContent = `${clock ? clock[1] : captured} · ${e.seconds} сек.`;
   if (e.model_id) stamp.textContent += ' · ' + e.model_id +
     (e.tokens_per_second == null ? '' : ' · ' + Number(e.tokens_per_second).toFixed(1) + ' ток/с');
   return stamp;
@@ -229,12 +323,12 @@ function countObservations(events) {
   // Count completed entries only; streaming updates are not additional observations.
   const current = new Map();
   for (const event of events) {
-    if (event.kind === 'question' || event.pending) continue;
+    if (!visibleEvent(event) || event.pending) continue;
     const key = JSON.stringify(event);
     current.set(key, (current.get(key) || 0) + 1);
   }
   if (current.size === 0) unreadObservations = 0;
-  if (previousObservations !== null && (expandedPanel !== 'events' || document.hidden || !eventsFollow || !eventsAtEnd($('events')))) {
+  if (previousObservations !== null && (!observationsVisible() || document.hidden || !eventsFollow || !eventsAtEnd($('events')))) {
     for (const [key, count] of current) {
       unreadObservations += Math.max(0, count - (previousObservations.get(key) || 0));
     }
@@ -285,7 +379,7 @@ $('chat-clear').onclick = async () => {
   } catch (e) { $('error').textContent = e.message; }
   finally { clearingDialogue = false; updateChatTools(); await refresh(); }
 };
-let journalEvents = [], clearingJournal = false;
+let journalEvents = [], clearingJournal = false, journalHasCompleted = false;
 let archiveCursor = null, archiveLoading = false, evidenceRequest = 0;
 
 function eventSource(event) {
@@ -328,7 +422,7 @@ function eventCard(event, key, opened = new Set()) {
 }
 function updateJournalTools() {
   $('events-copy').disabled = !journalEvents.length;
-  $('events-clear').disabled = clearingJournal || !journalEvents.some(e => !e.pending);
+  $('events-clear').disabled = clearingJournal || !journalHasCompleted;
 }
 $('events-copy').onclick = async () => {
   try {
@@ -343,14 +437,14 @@ $('events-clear').onclick = async () => {
     await api('events/clear', {});
     dialogueRevision++;
     unreadObservations = 0;
-    eventsFollow = true; eventsScrollTop = 0;
+    eventsFollow = followEnabled; eventsScrollTop = 0;
     renderEvents(JSON.parse(previousEvents || '[]').filter(e => e.kind === 'question' || e.pending), true);
     updateUnreadBadge();
   } catch (e) { $('error').textContent = e.message; }
   finally { clearingJournal = false; updateJournalTools(); await refresh(); }
 };
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && expandedPanel === 'events' && eventsFollow) {
+  if (!document.hidden && observationsVisible() && eventsFollow) {
     $('events').scrollTop = $('events').scrollHeight;
     unreadObservations = 0; updateUnreadBadge();
   }
@@ -416,19 +510,36 @@ async function openEvidence(id) {
   } catch (e) { if (request === evidenceRequest) $('evidence-status').textContent = e.message; }
 }
 
+$('event-filter').onchange = () => {
+  selectedEventSource = $('event-filter').value;
+  previousObservations = null; unreadObservations = 0;
+  eventsFollow = followEnabled; eventsScrollTop = 0;
+  renderEvents(JSON.parse(previousEvents || '[]'), true);
+  if (followEnabled) $('events').scrollTop = $('events').scrollHeight;
+};
+$('events-follow').onchange = () => {
+  followEnabled = $('events-follow').checked;
+  eventsFollow = followEnabled;
+  if (followEnabled) {
+    $('events').scrollTop = $('events').scrollHeight;
+    unreadObservations = 0; updateUnreadBadge();
+  }
+};
 function renderEvents(events, force = false) {
   if ((clearingDialogue || clearingJournal) && !force) return;
-  journalEvents = events.filter(e => e.kind !== 'question');
+  journalEvents = events.filter(visibleEvent);
+  journalHasCompleted = events.some(e => e.kind !== 'question' && !e.pending);
   updateJournalTools();
   dialogueEvents = events.filter(e => e.kind === 'question');
   updateChatTools();
+  updateDialogueProgress();
   const key = JSON.stringify(events);
-  if (key === previousEvents) return;
+  if (key === previousEvents && !force) return;
   previousEvents = key;
   countObservations(events);
   for (const id of ['events', 'chat']) {
     const pane = $(id);
-    const items = events.filter(e => id === 'chat' ? e.kind === 'question' : e.kind !== 'question');
+    const items = events.filter(e => id === 'chat' ? e.kind === 'question' : visibleEvent(e));
     const feedKey = JSON.stringify(items);
     if (renderedFeeds.get(id) === feedKey) continue;
     renderedFeeds.set(id, feedKey);
@@ -436,7 +547,7 @@ function renderEvents(events, force = false) {
     const follow = pane.scrollHeight - pane.scrollTop - pane.clientHeight < (id === 'chat' ? 4 : 40);
     const oldScroll = pane.scrollTop;
     // Preserve a visible entry even when the bounded journal evicts older rows.
-    const eventFollow = id === 'events' && eventsFollow && (pane.hidden || !pane.children.length || eventsAtEnd(pane));
+    const eventFollow = id === 'events' && followEnabled && eventsFollow && (pane.hidden || !pane.children.length || eventsAtEnd(pane));
     const anchor = id === 'events' && !eventFollow && !pane.hidden
       ? [...pane.children].find(el => el.getBoundingClientRect().bottom > pane.getBoundingClientRect().top) : null;
     const anchorKey = anchor?.dataset.eventKey;
@@ -449,7 +560,7 @@ function renderEvents(events, force = false) {
       if (id === 'chat') {
         card.classList.add('chat-exchange');
         const question = messageBubble('user', e.question || '');
-        const answer = messageBubble('model', e.answer || '', e.pending);
+        const answer = messageBubble('model', e.answer || '', e.pending, e);
         const stamp = eventStamp(e);
         answer.insertBefore(stamp, answer.lastElementChild);
         appendReasoning(answer, e, reasoningKey, opened);
@@ -467,7 +578,7 @@ function renderEvents(events, force = false) {
     pane.replaceChildren(...entries);
     if (id === 'events') {
       if (!pane.hidden) {
-        eventsFollow = eventFollow || entries.length === 0;
+        eventsFollow = followEnabled && (eventFollow || entries.length === 0);
         const restored = anchorKey && entries.find(el => el.dataset.eventKey === anchorKey);
         pane.scrollTop = eventsFollow ? pane.scrollHeight : oldScroll;
         if (restored) pane.scrollTop += restored.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchorOffset;
@@ -516,6 +627,13 @@ function renderFocus(s) {
   if (showFocus && f) $('live').textContent = 'КАДР ПОИСКА';
 }
 // Dialogue readiness follows the language engine, not the detector or accordion.
+function updateDialogueProgress() {
+  const pending = dialogueEvents.some(e => e.pending);
+  const queued = currentStatus?.llm?.queued || 0;
+  const progress = $('dialog-progress');
+  progress.hidden = !(commandSending || pending || queued);
+  progress.textContent = commandSending ? 'Отправка запроса…' : pending ? 'Обработка запроса…' : `В очереди: ${queued}`;
+}
 function renderChatReadiness(s) {
   const title = $('chat-title');
   const ready = !!s?.model;
@@ -542,10 +660,18 @@ function renderSettingsIndicators(s) {
   setSettingsIndicator('analysis', s.auto ? (s.video_file&&!s.video_file.playing?'loading':'ready') : 'off', s.auto ? (s.video_file&&!s.video_file.playing?'Пауза':'Авто') : 'Выкл.');
   const modelId = s.settings.model_id;
   const spec = s.models.find(model => model.id === modelId);
-  const shortName = {qwen: 'Qwen', smol500: 'Smol 500M', smol22: 'Smol 2.2B'}[modelId];
-  setSettingsIndicator('model', s.model ? 'ready' : s.model_active ? 'loading' : 'off',
-    s.model ? (shortName || spec?.name || 'Готова') : s.model_active ? 'Загрузка' : 'Выкл.',
-    s.model ? `${spec?.name || modelId} — готова` : s.model_active ? 'Модель загружается' : 'Модель выключена');
+  const shortName = {qwen: 'Qwen', smol500: 'SmolVLM2', smol22: 'SmolVLM2'}[modelId];
+  $('model-panel-title').textContent = `${shortName || 'LLM'} · Языковая модель`;
+  // Readiness and activity are separate; a loaded model need not be generating.
+  const llmState = s.model ? (s.llm?.state === 'busy' || s.busy ? 'busy' : 'idle') : s.model_active ? 'loading' : 'off';
+  const modelStates = {
+    idle: ['ready', 'IDLE', 'загружена, ожидание запроса'],
+    busy: ['busy', 'BUSY', 'обрабатывает задачу'],
+    loading: ['loading', 'Загрузка', 'загружается'],
+    off: ['off', 'OFF', 'выключена'],
+  };
+  const [color, label, description] = modelStates[llmState];
+  setSettingsIndicator('model', color, label, `${spec?.name || modelId} — ${description}`);
   setSettingsIndicator('detector', s.detector_error ? 'error' : s.detector_ready ? 'ready' : s.detector_active ? 'loading' : 'off',
     s.detector_error ? 'Ошибка' : s.detector_ready ? 'YOLOE' : s.detector_active ? 'Загрузка' : 'Выкл.',
     s.detector_error || (s.detector_ready ? 'YOLOE готов' : s.detector_active ? 'YOLOE загружается' : 'YOLOE выключен'));
@@ -603,7 +729,7 @@ async function checkBackend() {
   } finally {
     clearTimeout(timeout);
     indicator.dataset.state = online?'online':'offline';
-    if (!online) {renderChatReadiness(null);$('question').querySelector('button').disabled=true;}
+    if (!online) {markQuickUnavailable();renderChatReadiness(null);$('question').querySelector('button').disabled=true;}
     const message = online?'Backend: доступен':'Backend: нет связи';
     indicator.title = message;
     indicator.setAttribute('aria-label', message);
@@ -653,9 +779,9 @@ async function refresh() {
     actionButton('detector-power',s.detector_active,'Включить детектор','Выключить детектор','detector-on','detector-off');
     $('detector-state').textContent=s.detector_error|| (s.detector_ready?'Готов':s.detector_active?'Загрузка…':'Выключен');
     $('detect-run').disabled=!s.source_ready||!s.detector_ready||!!s.event_rule?.manual_pending||(s.detector_busy&&!s.event_rule?.rule_job);
-    $('detect-clear').disabled=!s.detection&&!s.detector_busy&&!s.detector_auto;
+    $('detect-clear').disabled=!s.detection&&!s.detector_busy&&!s.detector_auto&&!s.event_rule?.enabled;
     $('detect-auto').disabled=!!s.event_rule?.enabled||(!s.detector_auto&&(!(s.camera||s.video_file)||!s.detector_ready));
-    $('detect-auto').textContent=s.event_rule?.enabled?'Управляет Auto':s.detector_auto?(media&&!media.playing?'Автодетекция · пауза (остановить)':'Остановить автодетекцию'):'Начать автодетекцию';
+    $('detect-auto').textContent=s.event_rule?.enabled?'Управляет диспетчер':s.detector_auto?(media&&!media.playing?'Автодетекция · пауза (остановить)':'Остановить автодетекцию'):'Начать автодетекцию';
     $('detect-auto').classList.toggle('active',!!s.detector_auto);
     const continuous=!!s.detector_auto&&(s.camera||media?.playing);
     $('detect-view').disabled=!s.detection&&!continuous;
@@ -671,7 +797,7 @@ async function refresh() {
     renderCameraPreview(s);
     const events = await api('events');
     if (revision === dialogueRevision) renderEvents(events);
-  }catch(e){renderChatReadiness(null);$('error').textContent=e.message; markDebugUnavailable();launchRevision=null;}finally{polling=false;}
+  }catch(e){markQuickUnavailable();renderChatReadiness(null);$('error').textContent=e.message; markDebugUnavailable();launchRevision=null;}finally{polling=false;}
 }
 for(const id of ['cam','model']) $(id).onclick=async()=>{try{$('error').textContent='';if(['camera-on','model-on','auto-on'].includes($(id).dataset.action))await save();await api('control/'+$(id).dataset.action,{});await refresh();}catch(e){$('error').textContent=e.message;}};
 $('save').onclick=async()=>{try{await save();$('error').textContent='Настройки применены';}catch(e){$('error').textContent=e.message;}};
@@ -691,7 +817,7 @@ $('question').onsubmit=async e=>{
   e.preventDefault();
   const text = $('text').value.trim();
   if (!text || clearingDialogue || commandSending || $('question').querySelector('button').disabled) return;
-  commandSending=true;
+  commandSending=true; updateDialogueProgress();
   $('question').querySelector('button').disabled=true;
   followNewQuestion();
   try {
@@ -699,7 +825,7 @@ $('question').onsubmit=async e=>{
     await api('question', {text});
     if($('text').value.trim()===text)$('text').value = '';
   } catch(e) { $('error').textContent = e.message; }
-  finally { commandSending=false; await refreshAfterAction(); }
+  finally { commandSending=false; updateDialogueProgress(); await refreshAfterAction(); }
 };
 for (const id of ['mirror','vertical_flip']) $(id).onchange=async()=>{try{await save();await refresh();}catch(e){$('error').textContent=e.message;}};
 $('focus-clear').onclick=async()=>{try{await api('focus/clear',{});await refresh();}catch(e){$('error').textContent=e.message;}};
@@ -923,20 +1049,37 @@ $('detect-view').onclick=()=>{showDetection=!showDetection;if(showDetection)show
 let quickBusy = false;
 function renderQuickControls(s) {
   const temporal = !!(s.camera || s.video_file), motion = s.motion;
+  const playing = !!(s.camera || s.video_file?.playing);
+  const rule = s.event_rule || {};
   const states = {
-    motion: [!!motion?.enabled && temporal, !temporal],
-    yolo: [temporal ? !!s.detector_auto : !!s.detection && showDetection, !s.source_ready || !s.detector_ready || !!s.event_rule?.enabled],
-    track: [!!s.detector_auto && s.multi_tracking_enabled !== false, !temporal || !s.detector_auto],
-    analyze: [!!s.auto, !s.auto && (!(s.camera||s.video_file?.playing)||!s.model||s.tracking)],
-    auto: [!!s.event_rule?.enabled, !s.event_rule?.enabled && (!temporal || !s.source_ready || !motion?.enabled || !s.detector_ready || !!s.detector_auto || !!s.detector_busy || !$('rule-motion-yolo').checked)],
+    motion: [!!motion?.enabled && temporal, !temporal,
+      motion?.enabled && temporal ? (playing ? 'active' : 'idle') : 'off',
+      'Обнаружение движения OpenCV'],
+    yolo: [temporal ? !!s.detector_auto : !!s.detection && showDetection,
+      !s.source_ready || !s.detector_ready || !!rule.enabled,
+      s.detector_error ? 'error' : s.detector_busy ? 'busy' :
+        s.detector_ready ? (s.detector_auto && playing ? 'active' : 'idle') : s.detector_active ? 'idle' : 'off',
+      s.detector_error || 'YOLOE: автодетекция на видео; для фото — детекция кадра'],
+    track: [!!s.detector_auto && s.multi_tracking_enabled !== false, !temporal || !s.detector_auto,
+      s.detector_auto && s.multi_tracking_enabled !== false ? (playing ? 'active' : 'idle') : 'off',
+      'Многообъектное сопровождение YOLOE между детекциями'],
+    analyze: [!!s.auto, !s.auto && (!playing || !s.model || s.tracking),
+      s.llm?.role === 'auto' ? 'busy' : s.auto ? (playing ? 'active' : 'idle') : 'off',
+      'Периодический смысловой анализ кадров Qwen; отчёты в Событиях'],
+    auto: [!!rule.enabled, !rule.enabled && (!temporal || !s.source_ready || !motion?.enabled || !s.detector_ready || !!s.detector_auto || !!s.detector_busy || !$('rule-motion-yolo').checked),
+      rule.enabled ? (rule.running ? 'active' : 'idle') : 'off',
+      'Dispatcher: Motion → YOLOE; опционально YOLOE → Qwen'],
   };
-  for (const [name,[checked,disabled]] of Object.entries(states)) {
-    const control=$('quick-'+name);
+  const labels = {off:'выключено', idle:'ожидание / пауза', active:'активно', busy:'выполняет запрос', error:'ошибка'};
+  for (const [name,[checked,disabled,state,description]] of Object.entries(states)) {
+    const control=$('quick-'+name), label=control.closest('label');
     control.checked=checked;control.disabled=quickBusy||disabled;
+    label.dataset.state=state;
+    label.title=`${description} · ${labels[state]}`;
+    control.setAttribute('aria-label',`${label.querySelector('span').textContent}: ${labels[state]}`);
   }
   setSettingsIndicator('analysis',s.auto?'ready':'off',s.auto?'Активен':'Выкл.');
   setSettingsIndicator('motion', motion?.enabled&&temporal?'ready':'off',motion?.enabled&&temporal?(motion.active?'Движение':'Активен'):'Выкл.');
-  const rule=s.event_rule||{};
   $('rule-motion-yolo').disabled=!!rule.enabled;
   $('rule-quiet').disabled=!!rule.enabled;
   $('rule-scene-analysis').disabled=!!rule.enabled;
@@ -949,12 +1092,23 @@ function renderQuickControls(s) {
   $('rule-summary').textContent=rule.last_measurement ? `Последнее измерение: ${formatCounts(rule.last_measurement.counts)||'—'}` : '';
   $('motion-result').textContent=motion?.enabled&&temporal?`Изменение: ${motion.intensity}% · областей: ${motion.boxes?.length||0}`:'';
 }
+// Failed telemetry must not leave active-looking controls usable.
+function markQuickUnavailable() {
+  for(const control of document.querySelectorAll('.quick-controls input')) {
+    control.disabled=true;
+    const label=control.closest('label');
+    label.dataset.state='unknown';
+    label.title='Нет актуальных данных от backend';
+    control.setAttribute('aria-label',`${label.querySelector('span').textContent}: нет связи`);
+  }
+}
 function motionBody(enabled) {
   return {enabled,threshold:Number($('motion-threshold').value),min_area:Number($('motion-area').value),quiet_seconds:Number($('motion-quiet').value)};
 }
 async function quickAction(name,checked) {
   if(quickBusy||!currentStatus)return;
   quickBusy=true;
+  for(const control of document.querySelectorAll('.quick-controls input')) control.disabled=true;
   try {
     $('error').textContent='';
     if(name==='motion') {if(checked){showFocus=false;showDetection=true;} await api('motion',motionBody(checked));}
@@ -1249,7 +1403,7 @@ function diagnosticPacket(s) {
     testing: {last_frame: s.last_time || null, last_structured: s.last_structured,
       periodic: {enabled: s.auto, interval: s.settings.interval,
         changes_only: s.settings.changes_only, threshold: s.settings.change_threshold,
-        change_score: s.change_score}},
+        change_score: s.change_score, unchanged_suppressed: s.unchanged_suppressed}},
   };
 }
 function debugValue(value) {
@@ -1328,6 +1482,7 @@ function renderDebugCards(packet) {
     debugCard(target,'Последнее наблюдение Qwen',[['Время',l?.captured],['Состояние',debugState(l?.state),debugTone(l?.state)],['Возраст, сек.',l?.age_seconds],['Описание',l?.result?.description]],true);
   } else {
     const a=data.last_structured, r=a?.result;
+    debugCard(target,'Фильтр событий',[['Скрыто отчётов без изменений',data.periodic?.unchanged_suppressed]]);
     debugCard(target,'Структурированный анализ',[['Кадр',a?.frame_sequence],['Время',a?.captured],['Автоматический',a?.automatic],['Совпадение',r?.agreement,r?.agreement==null?'muted':r.agreement?'good':'warn'],['Описание',r?.description],['Неопределённость',r?.uncertainty],['Ошибка',a?.error,a?.error?'bad':'muted']],true);
     debugTable(target,'Сравнение по классам',['Класс','Qwen','YOLOE','Разница'],Object.entries(r?.differences||{}).map(([label,diff])=>[label,r.visual_counts?.[label],r.detector_counts?.[label],debugCell(diff,diff?'warn':'good')]));
   }

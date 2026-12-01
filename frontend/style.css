@@ -80,6 +80,12 @@ main>aside, .center{min-height:0;min-width:0;overflow:auto}section{padding:9px;m
 .settings-panels .settings-content { margin-top: 7px; }
 .settings-panels [hidden] { display: none !important; }
 .settings-panels > #save { width: 100%; }
+.settings-panels .settings-group { margin-top: 8px; padding: 6px 0 2px; border-top: 1px solid var(--border); }
+.settings-panels .settings-group > summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.settings-panels .settings-group > summary:focus-visible { outline: 2px solid #8ec5ff; outline-offset: 2px; }
+.settings-panels .settings-hint { display: block; margin-top: 5px; line-height: 1.4; }
+.settings-panels #model-indicator[data-state="busy"] { color: #8ec5ff; }
+
 
 #chat .chat-exchange {
   display: flex;
@@ -211,11 +217,17 @@ header { justify-content:space-between; flex-wrap:nowrap; gap:6px 16px; }
 #metrics .metric-number { color:#ffab55; }
 
 /* Keep the workspace focused on the image; diagnostics live in a separate dialog. */
-.quick-controls {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
-.quick-controls label {display:flex;align-items:center;gap:3px;margin:0;white-space:nowrap;font-size:12px;}
-.quick-controls label:has(input:checked) {color:var(--green);}
-.quick-controls label:has(input:disabled) {opacity:.5;}
+/* Checkboxes express mode intent; dots show actual engine activity. */
+.quick-controls {display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0;}
+.quick-controls label {display:inline-flex;align-items:center;gap:4px;margin:0;white-space:nowrap;font-size:12px;}
 .quick-controls input {margin:0;}
+.quick-state-dot {width:7px;height:7px;border-radius:50%;background:currentColor;flex:none;}
+.quick-controls label[data-state="off"], .quick-controls label[data-state="unknown"] {color:var(--muted);}
+.quick-controls label[data-state="idle"] {color:#e6ae65;}
+.quick-controls label[data-state="active"] {color:var(--green);}
+.quick-controls label[data-state="busy"] {color:#8ec5ff;}
+.quick-controls label[data-state="error"] {color:#ef5350;}
+.quick-controls input:disabled {opacity:.5;}
 #settings-detector .detector-actions {flex-wrap:wrap;}
 #motion-overlay {position:absolute;pointer-events:none;z-index:1;}
 #motion-overlay rect {fill:none;stroke:#ff9b55;stroke-dasharray:6 4;stroke-width:2;vector-effect:non-scaling-stroke;}
@@ -336,3 +348,25 @@ header { justify-content:space-between; flex-wrap:nowrap; gap:6px 16px; }
 #dialog-panel .entry details {color:#745222;}
 #dialog-panel .copy-feedback {color:#235f46;}
 #detect-classes[readonly] {cursor:default;color:var(--muted);}
+
+/* Right workspace: source filter and optional two-pane layout. */
+#event-options {display:flex;align-items:center;gap:6px;flex:none;margin-bottom:5px;flex-wrap:wrap;}
+#event-options select {flex:1;min-width:100px;width:auto;margin:0;}
+#event-options label {font-size:11px;white-space:nowrap;margin:0;}
+#right-panels[data-expanded="both"] {grid-template-rows:minmax(85px,var(--events-height,1fr)) 6px minmax(160px,1fr);gap:4px;}
+#right-divider {background:#46566b;border-radius:3px;cursor:row-resize;touch-action:none;}
+#right-divider:focus-visible,#right-divider:hover {outline:1px solid #8ec5ff;}
+#right-split-mode[aria-pressed="true"] {outline:2px solid #a98149;}
+#dialog-progress {font-size:11px;color:#51483a;margin-top:4px;flex:none;}
+#dialog-panel .message-system {border-left:3px solid #88734f;}
+#dialog-panel .message-model:not(.message-system) {border-left:3px solid #43866c;}
+.message-text strong {font-weight:700;}
+.message-text code {font-family:monospace;background:#0001;border-radius:3px;padding:0 2px;}
+.message-text pre {white-space:pre-wrap;background:#0001;padding:5px;border-radius:4px;overflow-wrap:anywhere;}
+.message-text ul,.message-text ol {margin:4px 0;padding-left:20px;white-space:normal;}
+.message-text p {margin:3px 0;}
+@media(max-width:850px) {
+  #right-panels[data-expanded="both"] {grid-template-rows:auto 6px auto;}
+  #right-panels[data-expanded="both"] #events,#right-panels[data-expanded="both"] #chat {min-height:180px;max-height:50vh;}
+  #right-divider {cursor:default;}
+}

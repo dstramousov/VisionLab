@@ -75,6 +75,10 @@ def parse_local(text: str) -> LocalCommand | None:
     if normalized in {'останови автодетекцию', 'выключи автодетекцию', 'зупини автодетекцію',
                       'stop detection', 'stop auto detection'}:
         return LocalCommand('stop')
+    # Motion is a sensor, not a YOLOE class. Reserve only explicit sensor requests.
+    if normalized in {'detect motion', 'detect movement', 'обнаруживай движение',
+                      'виявляй рух', 'detect motion in frame'}:
+        return None
     for action, prefix in PREFIXES:
         match = re.fullmatch(prefix + r'(?:\s*:\s*|\s+)(.*)', normalized)
         if not match:

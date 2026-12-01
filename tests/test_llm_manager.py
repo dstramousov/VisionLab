@@ -163,11 +163,13 @@ class SemanticCommandTest(unittest.TestCase):
         self.lab.busy = True
         with patch('backend.app.requests.post') as post:
             post.return_value.json.return_value = {'choices': [{'finish_reason': 'stop',
-                'message': {'content': 'Привет!'}}]}
+                'message': {'content': 'Привет!'}}], 'timings': {'predicted_per_second': 72.5}}
             self.lab.infer_dialogue('Привет', [], self.lab.model_revision)
             payload = post.call_args.kwargs['json']
         self.assertNotIn('image_url', json.dumps(payload))
         self.assertEqual(self.lab.events[-1]['answer'], 'Привет!')
+        self.assertEqual(self.lab.events[-1]['model_id'], 'qwen')
+        self.assertEqual(self.lab.events[-1]['tokens_per_second'], 72.5)
         self.assertFalse(self.lab.busy)
 
     def test_model_off_cancels_pending_jobs(self) -> None:

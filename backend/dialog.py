@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from backend.search import timed_search
+
 
 class Command(BaseModel):
     """Allow only known visual operations and bounded arguments."""
@@ -15,7 +17,7 @@ class Command(BaseModel):
                     'auto_off', 'options', 'search_view', 'live_view', 'clarify',
                     'select_find', 'select_track', 'follow_focus', 'notify_loss',
                     'track_all', 'track_except', 'track_none', 'dialogue',
-                    'update_detection', 'set_detection', 'search_detection', 'detection_on', 'detection_off',
+                    'update_detection', 'set_detection', 'search_detection', 'snapshot_find', 'detection_on', 'detection_off',
                     'motion_on', 'motion_off', 'motion_only', 'observation_stop',
                     'system_status', 'capabilities', 'camera_on', 'camera_off',
                     'tracking_on', 'tracking_off', 'rule_on', 'rule_off']
@@ -47,7 +49,7 @@ class Command(BaseModel):
             raise ValueError('Options required')
         if self.action not in ('options', 'track') and (self.trajectory is not None or self.verify_interval is not None):
             raise ValueError('Unexpected options')
-        operations = {'update_detection', 'set_detection', 'search_detection'}
+        operations = {'update_detection', 'set_detection', 'search_detection', 'snapshot_find'}
         if self.action in operations:
             required = {'add', 'remove'} if self.action == 'update_detection' else {'add'}
             if not required <= self.model_fields_set:
@@ -194,6 +196,29 @@ def guard_scope(command: Command, text: str) -> Command:
     return command
 
 
+def guard_search(command: Command, text: str) -> Command:
+    """Prevent an explicit one-shot request from changing continuous settings."""
+    if timed_search(text):
+        return Command(action='clarify', message='Поиск с ограничением времени пока не поддерживается. Укажите разовый поиск без таймера.')
+    normalized = ' '.join(text.casefold().split())
+    if re.match(r'^(?:ищи|шукай|look for)\b', normalized) and command.action == 'snapshot_find':
+        return Command(action='search_detection', add=command.add)
+    if not re.match(r'^(?:найди|отыщи|знайди|find|locate|выдели все|покажи,? где)\b', normalized):
+        return command
+    if re.search(r'\b(?:следи|отслеживай|сопровождай|follow|track|стеж)\b', normalized):
+        return command
+    if command.action == 'search_detection':
+        return Command(action='snapshot_find', add=command.add)
+    if command.action == 'select_find' and re.match(r'^(?:найди|отыщи|знайди|find|выдели) (?:все|всі|усі|all)\b', normalized):
+        if re.fullmatch(r'(?:найди|отыщи|знайди|find|выдели) (?:все|всі|усі|all) [\w-]+[.!]?', normalized):
+            return Command(action='snapshot_find', add=[command.object_class])
+        return Command(action='clarify', message='Уточните общий поиск или выбор конкретных объектов по признаку.')
+    if command.action in ('set_detection', 'update_detection', 'detection_on', 'detection_off',
+                          'select_track', 'track_all', 'track_none'):
+        return Command(action='clarify', message='Уточните запрос разового поиска: постоянные настройки не изменены.')
+    return command
+
+
 def guard_detection(command: Command, text: str) -> Command:
     """Reject known unsafe interpretations of negated detector commands.
 
@@ -259,7 +284,7 @@ def guard_subsystem(command: Command, text: str) -> Command:
     mutating = {'motion_on', 'motion_off', 'motion_only', 'camera_on', 'camera_off',
                 'tracking_on', 'tracking_off', 'rule_on', 'rule_off', 'auto_on', 'auto_off',
                 'detection_on', 'detection_off', 'observation_stop', 'search_detection',
-                'set_detection', 'update_detection', 'track_all', 'track_none', 'clear'}
+                'set_detection', 'update_detection', 'snapshot_find', 'track_all', 'track_none', 'clear'}
     if motion_target and toggle and command.action in mutating - {'motion_on', 'motion_off', 'motion_only', 'rule_on', 'rule_off'}:
         return Command(action='clarify', message='Уточните, нужно ли управлять Motion (OpenCV) или другой подсистемой.')
     # Exclusive/global actions have wider effects than a single sensor toggle.

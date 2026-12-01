@@ -587,7 +587,8 @@ function renderEvents(events, force = false) {
     } else pane.scrollTop = follow ? pane.scrollHeight : oldScroll;
   }
 }
-let focusKey = '', showFocus = false, viewRevision = 0;
+let focusKey = '', showFocus = false, viewRevision = 0, snapshotRevision = null;
+function snapshotVisible(s) { return !!s?.search_result && snapshotRevision === s.search_result.revision; }
 function renderFocus(s) {
   const f = s.focus;
   const key = f ? `${f.captured}:${f.state}:${JSON.stringify(f.box)}:${f.refinement}` : '';
@@ -602,10 +603,15 @@ function renderFocus(s) {
   }
   if (s.view_revision !== viewRevision) {
     viewRevision = s.view_revision;
+    snapshotRevision = s.requested_view === 'snapshot' ? s.search_result?.revision ?? null : null;
+    if (snapshotRevision !== null) showDetection = true;
     showFocus = s.requested_view === 'search' && !!f;
     if(showFocus) $('focus-image').src='/api/focus/frame?t='+Date.now();
     if(s.requested_view === 'live' && ['ALL','EXCLUDE'].includes(s.tracking_diagnostics?.attention_mode))showDetection=true;
   }
+  if (!s.search_result) snapshotRevision = null;
+  $('snapshot-view').hidden = !s.search_result;
+  $('snapshot-view').textContent = snapshotVisible(s) ? 'Вернуться к наблюдению' : 'Кадр поиска';
   const states = {searching:'поиск…',found:'рамка получена (проверьте)',missing:'не найден',invalid:'некорректный ответ',error:'ошибка',limit:'лимит генерации',initializing:'инициализация трекера',tracking:'отслеживается',lost:f?.directed?'потерян — новый поиск по команде':'потерян — повторный поиск',ambiguous:'уточните объект'};
   $('focus-status').textContent = f ? `${f.target} · ${states[f.state]} · ${f.live_box ? ' · px: '+f.live_box.join(', ') : ''}${s.tracking ? ' · потери: '+s.losses+' · повторы: '+s.retries : ''}` : 'Фокус не задан';
   const badge = $('focus-indicator');
@@ -829,7 +835,8 @@ $('question').onsubmit=async e=>{
 };
 for (const id of ['mirror','vertical_flip']) $(id).onchange=async()=>{try{await save();await refresh();}catch(e){$('error').textContent=e.message;}};
 $('focus-clear').onclick=async()=>{try{await api('focus/clear',{});await refresh();}catch(e){$('error').textContent=e.message;}};
-$('focus-view').onclick=()=>{showDetection=false;showFocus=!showFocus;if(showFocus)$('focus-image').src='/api/focus/frame?t='+Date.now();refresh();};
+$('snapshot-view').onclick=()=>{snapshotRevision=snapshotVisible(currentStatus)?null:currentStatus?.search_result?.revision??null;showFocus=false;showDetection=true;refresh();};
+$('focus-view').onclick=()=>{snapshotRevision=null;showDetection=false;showFocus=!showFocus;if(showFocus)$('focus-image').src='/api/focus/frame?t='+Date.now();refresh();};
 $('refine').onclick=async()=>{try{await api('focus/refine',{});await refresh();}catch(e){$('error').textContent=e.message;}};
 for(const id of ['trajectory','verify-interval']) $(id).onchange=async()=>{try{await api('attention/settings',{trajectory:$('trajectory').checked,verify_interval:Number($('verify-interval').value)});await refresh();}catch(e){$('error').textContent=e.message;}};
 
@@ -1043,7 +1050,7 @@ $('detect-auto').onclick=async()=>{try{
   else {showDetection=true;await api('detect/auto',{request:{classes:$('detect-classes').value.split(',').map(s=>s.trim()).filter(Boolean),confidence:Number($('detect-confidence').value)},interval:Number($('detect-interval').value)});}
   await refresh();
 }catch(e){$('error').textContent=e.message;}};
-$('detect-view').onclick=()=>{showDetection=!showDetection;if(showDetection)showFocus=false;refresh();};
+$('detect-view').onclick=()=>{snapshotRevision=null;showDetection=!showDetection;if(showDetection)showFocus=false;refresh();};
 
 // Fast controls are views of backend state, not independent engine state.
 let quickBusy = false;
@@ -1178,7 +1185,7 @@ function showTooltip(item,index,event,rect) {
 }
 function layoutOverlay() {
   const img=$('detection-image'), svg=$('detection-overlay'), view=$('viewport');
-  if((currentStatus?.tracking_diagnostics?.attention_mode==='EXCLUDE'&&visibleDetection?.attention_mode!=='EXCLUDE')||focusPriority(currentStatus)||visibleDetection?.focus_active||!visibleDetection||img.hidden||!img.complete||!img.naturalWidth||!$('show-boxes').checked||!showDetection){svg.setAttribute('hidden','');hideTooltip();return;}
+  if((!visibleDetection?.snapshot_search&&((currentStatus?.tracking_diagnostics?.attention_mode==='EXCLUDE'&&visibleDetection?.attention_mode!=='EXCLUDE')||focusPriority(currentStatus)))||visibleDetection?.focus_active||!visibleDetection||img.hidden||!img.complete||!img.naturalWidth||!$('show-boxes').checked||!showDetection){svg.setAttribute('hidden','');hideTooltip();return;}
   const scale=Math.min(view.clientWidth/img.naturalWidth,view.clientHeight/img.naturalHeight);
   const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
   Object.assign(svg.style,{left:(view.clientWidth-w)/2+'px',top:(view.clientHeight-h)/2+'px',width:w+'px',height:h+'px'});
@@ -1219,7 +1226,7 @@ function focusPriority(s) {
   return !!(s?.tracking || (s?.focus?.directed && ['found','lost','initializing','tracking'].includes(s.focus.state)));
 }
 function realtimeWanted(s) {
-  return !!((s?.tracking || s?.motion?.enabled || (s?.detector_auto && showDetection)) && s.source_ready && (s.camera||s.video_file?.playing) && !showFocus);
+  return !snapshotVisible(s) && !!((s?.tracking || s?.motion?.enabled || (s?.detector_auto && showDetection)) && s.source_ready && (s.camera||s.video_file?.playing) && !showFocus);
 }
 function layoutFocus() {
   const img=$('detection-image'), svg=$('focus-overlay'), view=$('viewport');
@@ -1293,24 +1300,24 @@ function setLiveLabel(packet) {
 function renderDetection(s) {
   if(realtimeWanted(s)){renderLiveView(s);return;}
   stopLiveView();
-  const detection=s.detection,img=$('detection-image');
+  const snapshot=snapshotVisible(s), detection=snapshot?s.search_result:s.detection,img=$('detection-image');
   // Directed focus uses the original focus/CSRT stream, not the general detector overlay.
-  if(showFocus || focusPriority(s) || s.tracking_diagnostics?.attention_mode === 'EXCLUDE' || !detection || !showDetection){
+  if((!snapshot && (showFocus || focusPriority(s) || s.tracking_diagnostics?.attention_mode === 'EXCLUDE')) || !detection || !showDetection){
     detectionKey='';visibleDetection=null;selectedDetection=null;img.hidden=true;img.removeAttribute('src');$('detection-overlay').setAttribute('hidden','');hideTooltip();return;
   }
-  const url='/api/detect/frame?r='+detection.revision;
+  const url=(snapshot?'/api/search/frame?r=':'/api/detect/frame?r=')+detection.revision;
   if(detectionKey!==url){
     detectionKey=url;visibleDetection=null;selectedDetection=null;$('detection-overlay').setAttribute('hidden','');hideTooltip();
     img.hidden=true;
     img.onload=()=>{
-      if(detectionKey!==url||!showDetection||showFocus||focusPriority(currentStatus)||img.getAttribute('src')!==url)return;
-      visibleDetection=detection;$('live').textContent='КАДР ДЕТЕКЦИИ';img.hidden=false;$('video').hidden=true;$('focus-image').hidden=true;layoutOverlay();
+      if(detectionKey!==url||!showDetection||snapshot!==snapshotVisible(currentStatus)||(!snapshot&&(showFocus||focusPriority(currentStatus)))||img.getAttribute('src')!==url)return;
+      visibleDetection=detection;$('live').textContent=snapshot?'КАДР ПОИСКА':'КАДР ДЕТЕКЦИИ';img.hidden=false;$('video').hidden=true;$('focus-image').hidden=true;layoutOverlay();layoutMotion();layoutFocus();
     };
     img.onerror=()=>{if(detectionKey===url){detectionKey='';visibleDetection=null;selectedDetection=null;img.hidden=true;$('video').hidden=false;}};
     img.src=url;
   }
   if(visibleDetection){img.hidden=false;$('video').hidden=true;$('focus-image').hidden=true;}
-  $('live').textContent=visibleDetection?'КАДР ДЕТЕКЦИИ':'ЗАГРУЗКА КАДРА';
+  $('live').textContent=visibleDetection?(snapshot?'КАДР ПОИСКА':'КАДР ДЕТЕКЦИИ'):'ЗАГРУЗКА КАДРА';
 }
 new ResizeObserver(()=>{layoutOverlay();layoutMotion();layoutFocus();}).observe($('viewport'));
 for(const id of ['show-boxes','show-tooltips','show-labels','show-confidence']){
@@ -1396,7 +1403,7 @@ function diagnosticPacket(s) {
       detector_error: s.detector_error, backend: 'online',
     },
     dispatcher: s.event_rule || {},
-    sensors: {detector_config: s.detector_config, cameras: s.camera_devices, camera_actual: s.camera_actual, motion: s.motion, yoloe: s.detection, tracking: s.tracking_diagnostics,
+    sensors: {search: s.search_diagnostics, route: s.llm?.last_route, detector_config: s.detector_config, cameras: s.camera_devices, camera_actual: s.camera_actual, motion: s.motion, yoloe: s.detection, tracking: s.tracking_diagnostics,
       focus: s.focus, focus_tracking: s.tracking, detector_fps: s.detector_fps,
       tracker_fps: s.tracker_fps, last_fusion: s.last_fusion},
     memory: s.scene_memory || {state: 'unavailable'},
@@ -1472,6 +1479,7 @@ function renderDebugCards(packet) {
     debugCard(target,'YOLOE · настройки',[['Классы',data.detector_config?.request?.classes],['Порог',data.detector_config?.request?.confidence],['Интервал',data.detector_config?.interval]]);
     debugCard(target,'YOLOE · последнее измерение',[['Кадр',y?.captured],['Количество',debugCounts(y?.counts)],['Порог',y?.confidence],['Время, сек.',y?.seconds],['Устройство',y?.device],['FPS детектора',data.detector_fps]]);
     debugTable(target,'Рамки YOLOE',['Класс','Уверенность, %','XYXY (0–1)'],(y?.detections||[]).map(o=>[o.label,Math.round(o.confidence*1000)/10,o.box]));
+    debugCard(target,'Разовый поиск',[['Последняя команда',data.route?.selected],['Механизм',data.search?.mode],['Состояние',data.search?.state],['Классы',data.search?.classes],['Порог',data.search?.confidence],['Резервный Qwen',data.search?.fallback]]);
     debugCard(target,'Tracking',[['Состояние',debugState(t?.state),debugTone(t?.state)],['FPS',data.tracker_fps],['MultiTracker, мс',t?.multi_update_ms],['CSRT, мс',t?.focus_update_ms],['Возраст рамки CSRT, сек.',t?.focus_age_seconds],['Кадр',t?.sequence],['Режим внимания',t?.attention_mode],['Ожидает YOLOE',t?.visual_pending],['Фокус',data.focus?.target],['Сопровождение фокуса',data.focus_tracking],['Направленный поиск',data.focus?.directed],['Состояние фокуса',debugState(data.focus?.state),debugTone(data.focus?.state)],['Класс поиска',data.focus?.object_class],['Кандидатов',data.focus?.candidate_count],['Уведомление о потере',data.focus?.notify_loss]]);
     debugTable(target,'Текущие рамки трекера',['ID','Класс','Уверенность, %','XYXY (0–1)'],(t?.objects||[]).map(o=>[o.track_id,o.label,Math.round(o.confidence*1000)/10,o.box]));
     debugCard(target,'Sensor Fusion · последний запрос',[['Кадр',f?.frame?.sequence],['Время',f?.frame?.captured],['YOLOE',debugState(f?.yoloe?.state),debugTone(f?.yoloe?.state)],['Возраст YOLOE, сек.',f?.yoloe?.age_seconds],['Количество',debugCounts(f?.yoloe?.counts)],['Motion',debugState(f?.motion?.state),debugTone(f?.motion?.state)],['Tracking',debugState(f?.tracking?.state),debugTone(f?.tracking?.state)],['Память',debugState(f?.scene_memory?.state),debugTone(f?.scene_memory?.state)]]);

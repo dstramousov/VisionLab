@@ -311,3 +311,10 @@ Initial control and observation panel.
 - Record the backend PID, start time, UID and checkout before exec; serialize launch and stop, and verify process identity before signaling.
 - Recover owned processes independently of cwd visibility; report UNKNOWN instead of OFF for unverified occupied ports.
 - Add real cross-process Uvicorn lifecycle and stale PID regression tests. Preserve README and UI layout.
+
+## v0.0.50 -> v0.0.51
+
+- Independent one-shot open-vocabulary search with frozen detector boxes and temporary classes.
+- Route generic search separately from continuous detection and directed focus; use configured confidence.
+- Read-only Qwen fallback when snapshot detection is empty; never fabricate bounding boxes.
+- Search view and diagnostics; no timed tasks or changes to resident model lifecycle.

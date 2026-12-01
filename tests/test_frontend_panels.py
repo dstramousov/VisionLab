@@ -472,6 +472,27 @@ class PanelTest(unittest.TestCase):
             self.assertFalse(overlay.is_visible())
             page.check('#show-boxes')
             self.assertTrue(overlay.is_visible())
+            # One-shot search displays its own frozen JPEG and never replaces background counts.
+            page.evaluate("""async () => {
+                testStatus.search_result = {revision: 17, captured: 'search', snapshot_search: true,
+                    counts: {'potted plant':2}, seconds: 0.2, device: 'cuda:0', detections:[
+                    {label:'potted plant',confidence:.44,box:[.1,.1,.3,.4]},
+                    {label:'potted plant',confidence:.4,box:[.4,.1,.6,.5]}]};
+                testStatus.requested_view = 'snapshot'; testStatus.view_revision++;
+                await refresh();
+            }""")
+            page.wait_for_function("visibleDetection?.snapshot_search === true")
+            self.assertEqual(page.locator('#detection-overlay rect').count(), 2)
+            self.assertIn('/api/search/frame?r=17', page.locator('#detection-image').get_attribute('src'))
+            self.assertEqual(page.locator('#live').inner_text(), 'КАДР ПОИСКА')
+            self.assertIn('person: 2', page.locator('#detect-result').inner_text())
+            page.click('#snapshot-view')
+            page.wait_for_function("visibleDetection?.revision === 7")
+            self.assertEqual(page.locator('#detection-overlay rect').count(), 3)
+            page.click('#snapshot-view')
+            page.wait_for_function("visibleDetection?.revision === 17")
+            page.evaluate("async()=>{testStatus.search_result=null;await refresh();}")
+            self.assertFalse(page.locator('#snapshot-view').is_visible())
             page.evaluate("async () => {testStatus.detection = null; await refresh();}")
             self.assertFalse(page.locator('#detection-image').is_visible())
             self.assertTrue(page.locator('#detect-clear').is_disabled())

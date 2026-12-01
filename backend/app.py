@@ -29,13 +29,14 @@ from backend.commands import LocalCommand, WORDS, parse_local
 from backend.cameras import CameraCatalog, DEVICE_PATTERN, find_camera, select_format
 from backend.grounding import parse_box
 from backend.visual_prompt import (MAX_CANDIDATES, MAX_TRACK_START_AGE, candidate_image,
-                                   normalized_box, parse_selection, selection_prompt)
+                                   normalized_box, parse_selection, selection_prompt, Selection)
 from backend.dialog import (Command, context_messages, direct_question, guard_detection,
-                            guard_scope, guard_subsystem, parse_command, preserve_follow_intent,
+                            guard_scope, guard_search, guard_subsystem, parse_command, preserve_follow_intent,
                             question_fallback, router_prompt, scope_command)
 from backend.models import MODELS, catalog
 from backend.llm_manager import LLMManager, DialogueJob
 from backend.detection import DetectionRequest, DetectorSchedule, validate_detections, counts
+from backend.search import SearchController, snapshot_request, timed_search
 from backend.generation import GenerationProfile, default_profile, migrate_generation_defaults, model_prompt, repeated_suffix
 from backend.attention import crop_region, restore_box, overlap
 from backend.tracking import pixel_box, create_tracker
@@ -195,6 +196,7 @@ class Lab:
         self.detection = None
         self.detection_frame = None
         self.detection_revision = 0
+        self.search = SearchController()
         self.scene_memory = SceneMemory()
         self.fusion_detection: dict[str, Any] | None = None
         self.fusion_motion_stamp = ""
@@ -1206,6 +1208,7 @@ class Lab:
             self.auto = False
             self.cancel_scene_analysis()
             self.model_revision += 1
+            self.search.clear()
             for job in self.llm.cancel():
                 self.dialog_event(job.text, job.stamp, 'Команда отменена: модель выключена.', job.submitted, local=True)
             self.reset_tracking()
@@ -1603,6 +1606,7 @@ class Lab:
 
     def clear_detection(self) -> None:
         """Invalidate the detector snapshot while holding the state lock."""
+        self.search.clear()
         self.count_stabilizer.reset()
         self.scene_memory.reset()
         self.fusion_detection = None
@@ -1748,9 +1752,105 @@ class Lab:
                             'answer': 'Ожидаю завершения текущей детекции YOLOE…',
                             'seconds': 0, 'pending': True}
             return
+        active_tracking = self.tracking or bool(self.detector_auto and self.multi_tracking_enabled
+                                                and self.multi_tracker.packet())
+        if command.action == 'snapshot_find' or (command.action == 'select_find' and active_tracking):
+            self.begin_snapshot_search(command, text)
+            return
         if track:
             create_tracker()
         self.begin_visual_prompt(command, text)
+
+    def begin_snapshot_search(self, command: Command, text: str) -> None:
+        """Reserve a frozen source and a detector slot without changing observation."""
+        directed = command.action == 'select_find'
+        request = snapshot_request([command.object_class] if directed else command.add,
+                                   self.configured_detection().request.confidence)
+        frame, stamp = self.frame, self.frame_time
+        revision = self.search.begin(request, stamp)
+        if directed:
+            self.search.diagnostic['mode'] = 'directed_snapshot'
+        submitted = time.monotonic()
+        self.busy = self.detector_busy = True
+        self.started = submitted
+        self.rule_job = False
+        self.pending = {'captured': stamp, 'kind': 'question', 'question': text,
+                        'answer': 'Разовый поиск YOLOE…', 'seconds': 0, 'pending': True}
+        threading.Thread(target=self.snapshot_search_infer, args=(request, text, frame, stamp,
+                         self.orientation_epoch, self.model_revision, revision, submitted,
+                         command.target if directed else None), daemon=True).start()
+
+    def snapshot_search_infer(self, request: DetectionRequest, text: str, frame: bytes,
+                              stamp: str, epoch: int, model_revision: int, revision: int,
+                              submitted: float, target: str | None = None) -> None:
+        """Detect all instances once; a visual fallback may describe but never draw boxes."""
+        def current() -> bool:
+            return (revision == self.search.revision and epoch == self.orientation_epoch
+                    and model_revision == self.model_revision and not self.shutdown.is_set())
+
+        answer = 'Поиск отменён: состояние изменилось.'
+        state = 'cancelled'
+        fallback = False
+        try:
+            try:
+                response = requests.post(f'{DETECTOR_API}/detect', json={
+                    'image': base64.b64encode(frame).decode(), 'request': request.model_dump()}, timeout=(10, 180))
+                response.raise_for_status()
+                packet = response.json()
+                if packet.get('error'):
+                    raise RuntimeError(packet['error'])
+                items = validate_detections(packet['detections'], request)
+            finally:
+                with self.lock:
+                    self.detector_busy = False
+            with self.lock:
+                if not current():
+                    return
+            selection_state = None
+            if target and items:
+                if len(items) > MAX_CANDIDATES:
+                    selection_state, items = 'ambiguous', []
+                else:
+                    result = self.select_search_candidate(frame, items, target, selection_prompt())
+                    selection_state = result.state
+                    items = [items[result.candidate-1]] if result.candidate is not None else []
+            with self.lock:
+                if not current():
+                    return
+                self.search.publish(request, frame, stamp, items, time.monotonic()-submitted,
+                                    str(packet.get('device', '?')))
+                self.requested_view = 'snapshot'
+                self.view_revision += 1
+                totals = counts(items, request.classes)
+                answer = 'Разовый поиск YOLOE: ' + ', '.join(f'{label}: {n}' for label, n in totals.items()) + '.'
+                state = 'found' if items else selection_state or 'missing'
+                if selection_state == 'ambiguous':
+                    answer += ' Несколько кандидатов: уточните положение или признак объекта.'
+                if not items and selection_state != 'ambiguous':
+                    fallback = True
+                    self.pending['answer'] = 'YOLOE не нашла объекты; проверяю кадр через Qwen…'
+            if fallback:
+                answer += ' Отсутствие детекций не доказывает отсутствие объектов.'
+                try:
+                    description = self.describe_search_frame(frame, request.classes, target)
+                    answer += ' Предположение Qwen (без подтверждённых рамок): ' + description
+                    state = 'fallback'
+                except Exception as exc:
+                    answer += ' Дополнительный анализ не выполнен: ' + str(exc)[:200]
+                    state = 'fallback_error'
+        except Exception as exc:
+            LOG.warning('Snapshot search failed: %s', exc)
+            answer = 'Разовый поиск не выполнен: ' + str(exc)[:300]
+            state = 'error'
+        finally:
+            with self.lock:
+                if current():
+                    self.search.diagnostic.update(state=state, fallback=fallback)
+                    self.dialog_event(text, stamp, answer, submitted)
+                else:
+                    self.dialog_event(text, stamp, 'Разовый поиск отменён: состояние изменилось.', submitted)
+                self.busy = False
+                self.pending = None
 
     def service_visual_pending(self) -> None:
         """Serve a bounded user job ahead of the next background detection."""
@@ -1786,10 +1886,9 @@ class Lab:
     def begin_visual_prompt(self, command: Command, text: str) -> None:
         """Reserve a fresh frame and the detector slot under the state lock."""
         track = command.action in ('select_track', 'track_except')
-        schedule = self.detector_auto or self.rule.schedule
-        request = DetectionRequest(classes=[command.object_class],
-                                   confidence=schedule.request.confidence if schedule else 0.4)
+        request = snapshot_request([command.object_class], self.configured_detection().request.confidence)
         prompt = selection_prompt()
+        self.search.clear()
         self.reset_tracking()
         self.attention_mode = 'EXCLUDE' if command.action == 'track_except' else 'INCLUDE'
         if not self.static_image and (self.video_file is None or self.video_file.playing):
@@ -1815,6 +1914,38 @@ class Lab:
                          frame, stamp, self.orientation_epoch, self.track_epoch,
                          self.model_revision, submitted, track, prompt), daemon=True).start()
 
+    def select_search_candidate(self, frame: bytes, items: list[dict[str, Any]],
+                                target: str, prompt: str) -> Selection:
+        """Select only a numbered detector box on the original frozen frame."""
+        annotated = candidate_image(frame, items)
+        response = self.llm.complete('grounding', {
+            'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': [
+                image_part(annotated), {'type': 'text', 'text': json.dumps({
+                    'target': target, 'candidates': [{'index': i, **item} for i, item in enumerate(items, 1)]
+                }, ensure_ascii=False)}]}], 'max_tokens': 128, 'temperature': 0,
+            'response_format': {'type': 'json_object'}, 'stream': False,
+            'chat_template_kwargs': {'enable_thinking': False}}, timeout=(10, 90))
+        response.raise_for_status()
+        choice = response.json()['choices'][0]
+        if choice.get('finish_reason') != 'stop':
+            raise ValueError('Незавершённый ответ выбора объекта')
+        result = parse_selection(choice['message']['content'], len(items))
+        return result
+
+    def describe_search_frame(self, frame: bytes, classes: list[str], target: str | None = None) -> str:
+        """Return a read-only visual hint, never a coordinate or detector result."""
+        response = self.llm.complete('grounding', {
+            'messages': [{'role': 'system', 'content': 'Inspect the supplied frozen image. Describe only whether the requested objects appear visible and their approximate location in Russian. If uncertain say so. Do not provide coordinates or claim detection succeeded.'},
+                         {'role': 'user', 'content': [image_part(frame), {'type': 'text', 'text': json.dumps({'classes': classes, 'target': target}, ensure_ascii=False)}]}],
+            'max_tokens': 128, 'temperature': 0, 'stream': False,
+            'chat_template_kwargs': {'enable_thinking': False}}, timeout=(10, 90))
+        response.raise_for_status()
+        choice = response.json()['choices'][0]
+        description, _ = split_reasoning(choice['message'].get('content') or '', '')
+        if choice.get('finish_reason') != 'stop' or not description.strip():
+            raise ValueError('Незавершённый визуальный ответ')
+        return description.strip()
+
     def visual_prompt_infer(self, request: DetectionRequest, target: str, text: str,
                             frame: bytes, stamp: str, epoch: int, track_epoch: int,
                             model_revision: int, submitted: float, track: bool, prompt: str) -> None:
@@ -1825,6 +1956,7 @@ class Lab:
                     and self.focus.get('directed', False))
 
         state, chosen, items, failure = 'missing', None, [], None
+        hint = ''
         try:
             try:
                 response = requests.post(f'{DETECTOR_API}/detect', json={
@@ -1844,22 +1976,15 @@ class Lab:
             if len(items) > MAX_CANDIDATES:
                 state = 'ambiguous'
             elif items:
-                annotated = candidate_image(frame, items)
-                response = self.llm.complete('grounding', {
-                    'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': [
-                        image_part(annotated), {'type': 'text', 'text': json.dumps({
-                            'target': target, 'candidates': [{'index': i, **item} for i, item in enumerate(items, 1)]
-                        }, ensure_ascii=False)}]}], 'max_tokens': 128, 'temperature': 0,
-                    'response_format': {'type': 'json_object'}, 'stream': False,
-                    'chat_template_kwargs': {'enable_thinking': False}}, timeout=(10, 90))
-                response.raise_for_status()
-                choice = response.json()['choices'][0]
-                if choice.get('finish_reason') != 'stop':
-                    raise ValueError('Незавершённый ответ выбора объекта')
-                result = parse_selection(choice['message']['content'], len(items))
+                result = self.select_search_candidate(frame, items, target, prompt)
                 state = result.state
                 if result.candidate is not None:
                     chosen = items[result.candidate-1]
+            if state == 'missing' and not track:
+                try:
+                    hint = ' Предположение Qwen (без подтверждённых рамок): ' + self.describe_search_frame(frame, request.classes, target)
+                except Exception as exc:
+                    hint = ' Дополнительный анализ не выполнен: ' + str(exc)[:200]
         except Exception as exc:
             LOG.warning('Directed visual search failed: %s', exc)
             failure = str(exc)[:300]
@@ -1873,6 +1998,9 @@ class Lab:
                             box = normalized_box(chosen)
                             self.focus.update(state='found', box=box, confidence=chosen['confidence'])
                             answer = f'Выбран объект: {target} (YOLOE {chosen["confidence"]:.0%}).'
+                            if not track:
+                                self.requested_view = 'search'
+                                self.view_revision += 1
                             if track:
                                 try:
                                     self.start_directed_tracking()
@@ -1885,7 +2013,7 @@ class Lab:
                         elif state == 'ambiguous':
                             answer = 'Несколько подходящих кандидатов. Уточните положение или внешний признак объекта.'
                         elif state == 'missing':
-                            answer = 'Подходящий объект не найден. Это не доказывает его отсутствие.'
+                            answer = 'Подходящий объект не найден. Это не доказывает его отсутствие.' + hint
                         else:
                             answer = 'Поиск не выполнен: ' + str(failure)
                         self.tracking_event('Направленный поиск: ' + answer)
@@ -2031,7 +2159,10 @@ class Lab:
         self.execute_local(LocalCommand('stop'))
         self.auto = False
         self.cancel_scene_analysis()
-        self.visual_pending = None
+        if self.visual_pending is not None:
+            self.visual_pending = None
+            self.busy = False
+            self.pending = None
         self.reset_tracking()
         self.focus = self.focus_frame = None
         self.set_group_tracking(False)
@@ -2110,6 +2241,9 @@ class Lab:
             start = time.monotonic()
             stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
             local = None
+            if timed_search(text):
+                self.dialog_event(text, stamp, 'Поиск с ограничением времени пока не поддерживается. Укажите разовый поиск без таймера.', start, local=True)
+                return
             try:
                 local = parse_local(text)
             except ValueError as exc:
@@ -2230,7 +2364,7 @@ class Lab:
                 answer, _ = split_reasoning(choice['message'].get('content') or '', '')
                 proposed = parse_command(answer)
                 proposed_action = proposed.action
-                command = guard_detection(guard_scope(preserve_follow_intent(guard_subsystem(proposed, text), text), text), text)
+                command = guard_search(guard_detection(guard_scope(preserve_follow_intent(guard_subsystem(proposed, text), text), text), text), text)
                 LOG.info('Command routing: proposed=%s selected=%s', proposed.action, command.action)
                 if command.action in ('find', 'track'):
                     raise ValueError('Для направленного поиска требуется класс YOLOE')
@@ -2305,7 +2439,7 @@ class Lab:
         if action == 'capabilities':
             return ('VisionLab — локальная мультимодальная система. Qwen понимает команды, '
                     'отвечает на вопросы и анализирует кадры по запросу. YOLOE ищет объекты '
-                    'заданных классов, Motion (OpenCV) обнаруживает движение, Tracking '
+                    'заданных классов разово или непрерывно, Motion (OpenCV) обнаруживает движение, Tracking '
                     'сопровождает объекты. Можно управлять камерой, анализаторами и правилом '
                     'Motion → YOLOE, спрашивать состояние системы. Модель не видит кадр '
                     'в текстовом режиме; для анализа запросите описание сцены.')
@@ -2381,7 +2515,7 @@ class Lab:
                       else 'Сопровождение внимания остановлено. Фоновая детекция продолжает работать.')
             self.tracking_event(answer)
             return answer
-        if action in ('select_find', 'select_track', 'track_except'):
+        if action in ('snapshot_find', 'select_find', 'select_track', 'track_except'):
             self.submit_visual_prompt(command, text)
             return None
         if action == 'follow_focus':
@@ -2431,6 +2565,10 @@ class Lab:
             self.apply_dialog_options(command)
             return 'Настройки внимания изменены.'
         if action in ('search_view', 'live_view'):
+            if action == 'search_view' and self.search.result is not None:
+                self.requested_view = 'snapshot'
+                self.view_revision += 1
+                return 'Показан кадр разового поиска.'
             if action == 'search_view' and not self.focus_frame:
                 raise RuntimeError('Нет кадра поиска')
             self.requested_view = 'search' if action == 'search_view' else 'live'
@@ -2602,7 +2740,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.50', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.51', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -2655,7 +2793,7 @@ def status() -> dict[str, Any]:
                                 'focus_update_ms': round(lab.focus_update_ms, 2),
                                 'multi_update_ms': round(lab.multi_update_ms, 2) if tracker_current else None,
                                 'focus_age_seconds': round(time.monotonic()-lab.focus_sample_at, 3) if lab.focus_sample_at and lab.tracking else None}
-        return {'startup': profile_status(), 'llm': {**lab.llm.packet(), 'state': llm_state, 'last_route': lab.last_command_route}, 'unchanged_suppressed': lab.unchanged_suppressed, 'periodic_stats': lab.periodic_stats.packet(), 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_config': lab.configured_detection().model_dump(), 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': model_ready, 'model_active': model_active, 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
+        return {'startup': profile_status(), 'llm': {**lab.llm.packet(), 'state': llm_state, 'last_route': lab.last_command_route}, 'unchanged_suppressed': lab.unchanged_suppressed, 'periodic_stats': lab.periodic_stats.packet(), 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'search_result': lab.search.result, 'search_diagnostics': lab.search.diagnostic, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_config': lab.configured_detection().model_dump(), 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': model_ready, 'model_active': model_active, 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
 
 
 @app.post('/api/settings')
@@ -2890,6 +3028,15 @@ def detection_frame(r: int | None = None) -> Response:
     """Return the clean snapshot matching the requested result revision."""
     with lab.lock:
         frame = lab.detection_frame if lab.detection and (r is None or lab.detection['revision'] == r) else None
+    return Response(frame or b'', media_type='image/jpeg', status_code=200 if frame else 404,
+                    headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/api/search/frame')
+def search_frame(r: int) -> Response:
+    """Return the exact JPEG matching the independent search result."""
+    with lab.lock:
+        frame = lab.search.frame if lab.search.result and lab.search.revision == r else None
     return Response(frame or b'', media_type='image/jpeg', status_code=200 if frame else 404,
                     headers={'Cache-Control': 'no-store'})
 

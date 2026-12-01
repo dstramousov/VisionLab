@@ -60,11 +60,11 @@ function loadSettings(s) {
   $('fusion-control').hidden=s.settings.model_id!=='qwen';
   renderCameras(s,true);
   for(const k of ['interval','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
-  for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','mirror','vertical_flip','thinking','sensor_fusion']) $(k).checked=s.settings[k];
+  for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','show_unchanged','mirror','vertical_flip','thinking','sensor_fusion']) $(k).checked=s.settings[k];
 }
 function settingsBody() {
   const [width,height]=$('resolution').value.split('x').map(Number);
-  return {model_id:$('model_id').value,camera:currentStatus?.camera_active?currentStatus.settings.camera:$('camera').value,width:currentStatus?.camera_active?currentStatus.settings.width:width,height:currentStatus?.camera_active?currentStatus.settings.height:height,fps:currentStatus?.camera_active?currentStatus.settings.fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),thinking:$('thinking').checked,sensor_fusion:$('sensor_fusion').checked,mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked};
+  return {model_id:$('model_id').value,camera:currentStatus?.camera_active?currentStatus.settings.camera:$('camera').value,width:currentStatus?.camera_active?currentStatus.settings.width:width,height:currentStatus?.camera_active?currentStatus.settings.height:height,fps:currentStatus?.camera_active?currentStatus.settings.fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,show_unchanged:$('show_unchanged').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),thinking:$('thinking').checked,sensor_fusion:$('sensor_fusion').checked,mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked};
 }
 async function save() { await api('settings',settingsBody()); }
 // Panel preference is browser-local; neither switch changes the backend session.
@@ -1403,7 +1403,7 @@ function diagnosticPacket(s) {
     testing: {last_frame: s.last_time || null, last_structured: s.last_structured,
       periodic: {enabled: s.auto, interval: s.settings.interval,
         changes_only: s.settings.changes_only, threshold: s.settings.change_threshold,
-        change_score: s.change_score, unchanged_suppressed: s.unchanged_suppressed}},
+        change_score: s.change_score, unchanged_suppressed: s.unchanged_suppressed, stats: s.periodic_stats}},
   };
 }
 function debugValue(value) {
@@ -1482,7 +1482,13 @@ function renderDebugCards(packet) {
     debugCard(target,'Последнее наблюдение Qwen',[['Время',l?.captured],['Состояние',debugState(l?.state),debugTone(l?.state)],['Возраст, сек.',l?.age_seconds],['Описание',l?.result?.description]],true);
   } else {
     const a=data.last_structured, r=a?.result;
-    debugCard(target,'Фильтр событий',[['Скрыто отчётов без изменений',data.periodic?.unchanged_suppressed]]);
+    const p=data.periodic, counts=p?.stats;
+    debugCard(target,'Фильтр событий · с запуска backend',[
+      ['Проверено кадров',counts?.checked],['Пропущено до Qwen',counts?.skipped],
+      ['Запущено анализов',counts?.submitted],['Получено отчётов',counts?.completed],
+      ['Скрыто отчётов без изменений',p?.unchanged_suppressed],['Опубликовано отчётов',counts?.published],
+      ['Некорректных ответов',counts?.invalid],['Ошибок сравнения кадров',counts?.comparison_errors],
+      ['Сэкономлено вызовов, %',counts?.saved_percent],['Изменение яркости, %',p?.change_score]]);
     debugCard(target,'Структурированный анализ',[['Кадр',a?.frame_sequence],['Время',a?.captured],['Автоматический',a?.automatic],['Совпадение',r?.agreement,r?.agreement==null?'muted':r.agreement?'good':'warn'],['Описание',r?.description],['Неопределённость',r?.uncertainty],['Ошибка',a?.error,a?.error?'bad':'muted']],true);
     debugTable(target,'Сравнение по классам',['Класс','Qwen','YOLOE','Разница'],Object.entries(r?.differences||{}).map(([label,diff])=>[label,r.visual_counts?.[label],r.detector_counts?.[label],debugCell(diff,diff?'warn':'good')]));
   }

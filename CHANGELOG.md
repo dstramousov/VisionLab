@@ -286,3 +286,21 @@
 - Refine dialogue and event feed: safe basic Markdown, short timestamps with full timestamps in tooltips, source filters, follow control and optional resizable two-pane view.
 - Hide completed periodic reports that explicitly report no changes; retain raw saved observations in the archive and expose a session counter in Debug. No inference scheduling changes.
 - Preserve upper toolbar and author-maintained README.
+
+## v0.0.48
+
+- Use the existing optional frame-difference gate before periodic inference; default to enabled at 1% for new settings, preserve saved preferences.
+- Request validated structured Qwen Auto reports with an explicit changed flag and initial baseline; archive raw reports, publish descriptions only for changed reports, expose invalid reports.
+- Add process-lifetime scheduling and filtering counters in Debug. Preserve direct queries, existing model instance, author-maintained README and upper toolbar.
+
+## v0.0.49
+
+- Verify backend and owned model workers have exited and port 8090 is bindable before reporting a successful stop or restarting.
+- Mark newly launched processes with checkout ownership; retain narrow legacy recognition and bounded graceful shutdown with owned-process-only escalation. Never terminate an unrelated port owner.
+- Share the port availability check between run, stop and status; preserve the author-maintained README and UI.
+
+## v0.0.50
+
+- Record the backend PID, start time, UID and checkout before exec; serialize launch and stop, and verify process identity before signaling.
+- Recover owned processes independently of cwd visibility; report UNKNOWN instead of OFF for unverified occupied ports.
+- Add real cross-process Uvicorn lifecycle and stale PID regression tests. Preserve README and UI layout.

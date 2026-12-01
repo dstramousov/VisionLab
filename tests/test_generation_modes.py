@@ -85,6 +85,8 @@ class GenerationModeTest(unittest.TestCase):
                 settings = lab.settings.model_copy(update={**profile, 'model_id': model_id,
                     'thinking': enabled, 'save_observations': False})
                 content = '{"box":null}' if kind in ('focus', 'track', 'refine', 'verify') else 'A room.'
+                if kind == 'auto' and model_id == 'qwen':
+                    content = '{"changed":true,"description":"A room."}'
                 packet = {'choices': [{'delta': {'content': content}, 'finish_reason': 'stop'}]}
                 with patch('backend.app.requests.post') as post:
                     response = post.return_value.__enter__.return_value

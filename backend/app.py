@@ -43,7 +43,7 @@ from backend.video import MAX_VIDEO_BYTES, VideoCommand, VideoPlayback
 from backend.multitracking import MultiTracker, gray_frame, overlap as box_iou
 from backend.motion import MotionCommand, MotionSensor, MotionSettings
 from backend import event_archive
-from backend.event_filter import unchanged_report
+from backend.event_filter import PeriodicReport, PeriodicStats, periodic_prompt, unchanged_report
 from backend.event_archive import EvidenceFrame, MotionEvidence
 from backend.dispatcher import CountStabilizer, EventDispatcher, EventType, VisualEvent
 from backend.event_rules import MotionRule, RuleCommand
@@ -111,8 +111,9 @@ class Settings(BaseModel):
     generation_profiles: dict[str, GenerationProfile] = Field(default_factory=dict)
     mirror: bool = False
     vertical_flip: bool = False
-    changes_only: bool = False
-    change_threshold: float = Field(default=8.0, ge=1, le=100)
+    changes_only: bool = True
+    show_unchanged: bool = False
+    change_threshold: float = Field(default=1.0, ge=0.1, le=100)
 
 
 class Question(BaseModel):
@@ -153,6 +154,7 @@ class Lab:
         self.settings.prompt = model_prompt(self.settings.model_id)
         self.pending: dict[str, Any] | None = None
         self.unchanged_suppressed = 0
+        self.periodic_stats = PeriodicStats()
         self.view_revision = 0
         self.requested_view = "live"
         self.orientation_epoch = 0
@@ -1385,6 +1387,9 @@ class Lab:
 
     def infer(self, text: str, kind: str, frame: bytes, stamp: str, settings: Settings, epoch: int, track_epoch: int, submitted: float, region: tuple | None = None, reference: list | None = None, chat_text: str | None = None, fusion: dict[str, Any] | None = None) -> None:
         start = time.monotonic()
+        structured_periodic = kind == 'auto' and settings.model_id == 'qwen'
+        with self.lock:
+            previous = self.previous_frame if kind == 'auto' else None
         try:
             content = []
             if kind in ('focus', 'track', 'refine', 'verify'):
@@ -1394,8 +1399,8 @@ class Lab:
                     'normalized to 0..1000, origin top left, x right, y down. '
                     'If not visible return {"box":null}. Target: ' + text
                 )
-            elif kind == 'auto' and self.previous_frame is not None:
-                content.extend([{'type': 'text', 'text': 'Предыдущий кадр:'}, image_part(self.previous_frame)])
+            elif kind == 'auto' and previous is not None:
+                content.extend([{'type': 'text', 'text': 'Предыдущий кадр:'}, image_part(previous)])
                 text_for_model = 'Сравни предыдущий и текущий кадры. Кратко опиши только видимые изменения; если их нет, так и скажи.'
             else:
                 text_for_model = text
@@ -1405,8 +1410,8 @@ class Lab:
                 # A small VLM receives the image and the question, not router JSON or a Russian system turn.
                 english = text if kind == 'question' else 'Briefly describe this image.'
                 english = settings.prompt + '\n' + english
-                if kind == 'auto' and self.previous_frame is not None:
-                    content = [image_part(self.previous_frame), image_part(frame),
+                if kind == 'auto' and previous is not None:
+                    content = [image_part(previous), image_part(frame),
                                {'type': 'text', 'text': settings.prompt + '\nWhat visibly changed between these two images?'}]
                 else:
                     content = [image_part(frame), {'type': 'text', 'text': english}]
@@ -1436,6 +1441,12 @@ class Lab:
                 payload['chat_template_kwargs'] = {
                     'enable_thinking': settings.thinking and kind not in ('focus', 'track', 'refine', 'verify'),
                 }
+            if structured_periodic:
+                payload['messages'][0]['content'] += '\n' + periodic_prompt()
+                content[-1]['text'] = (
+                    'Compare previous and current image.' if previous is not None else 'Describe initial scene.')
+                payload.update(temperature=0, chat_template_kwargs={'enable_thinking': False},
+                               response_format={'type': 'json_object', 'schema': PeriodicReport.model_json_schema()})
             raw_answer = reasoning = ''
             speed = None
             finish = None
@@ -1513,7 +1524,7 @@ class Lab:
                 answer += '\n[Генерация остановлена: циклическое повторение]'
             if finish == 'length':
                 answer += '\n[Достигнут лимит генерации]'
-            if not answer.strip() and kind not in ('focus', 'track', 'refine', 'verify'):
+            if not answer.strip() and not structured_periodic and kind not in ('focus', 'track', 'refine', 'verify'):
                 raise RuntimeError('Модель не вернула текст ответа')
             if chat_text is not None and kind in ('focus', 'track', 'refine'):
                 labels = {'found': 'Координаты получены', 'missing': 'Объект не найден', 'limit': 'Достигнут лимит генерации', 'invalid': 'Некорректный ответ локализации'}
@@ -1522,6 +1533,24 @@ class Lab:
                     answer += ' Запрошено отслеживание; фактическое состояние отображается в панели фокуса.'
                 if kind == 'refine' and state != 'found':
                     answer += ' Прежняя рамка сохранена.'
+            archive_answer = answer
+            suppressed = False
+            invalid_periodic = False
+            if structured_periodic:
+                try:
+                    if finish != 'stop':
+                        raise ValueError(f'Incomplete periodic report: {finish}')
+                    report = PeriodicReport.model_validate_json(answer)
+                    if previous is None and not report.changed:
+                        raise ValueError('Initial scene must have a description')
+                    suppressed = not report.changed and not settings.show_unchanged
+                    answer = report.description.strip() if report.changed else 'Видимых изменений нет.'
+                except ValueError as exc:
+                    LOG.warning('Invalid periodic report: %s', exc)
+                    invalid_periodic = True
+                    answer = 'Некорректный ответ Qwen Auto: ' + answer
+            elif kind == 'auto' and finish == 'stop':
+                suppressed = not settings.show_unchanged and unchanged_report(answer)
             elapsed = time.monotonic() - start
             event_kind = 'question' if chat_text is not None else kind
             event_text = chat_text if chat_text is not None else text
@@ -1530,18 +1559,27 @@ class Lab:
                 event['camera_id'] = None
             if kind == 'auto':
                 with self.lock:
-                    if not self.camera_stop.is_set() and epoch == self.orientation_epoch:
+                    if (not self.camera_stop.is_set() and epoch == self.orientation_epoch
+                            and not invalid_periodic and finish == 'stop'):
                         self.previous_frame = frame
             if settings.save_observations:
                 with sqlite3.connect(DATA / 'observations.sqlite3') as db:
-                    db.execute('INSERT INTO events (captured,kind,question,answer,seconds,settings,frame) VALUES (?,?,?,?,?,?,?)', (stamp, event_kind, event_text, answer, elapsed, settings.model_dump_json(), frame if settings.save_frames else None))
+                    db.execute('INSERT INTO events (captured,kind,question,answer,seconds,settings,frame) VALUES (?,?,?,?,?,?,?)', (stamp, event_kind, event_text, archive_answer, elapsed, settings.model_dump_json(), frame if settings.save_frames else None))
             with self.lock:
                 self.duration = elapsed
                 self.tokens_per_second = speed
                 if event['kind'] == 'question':
                     self.append_event(event)
-                elif kind == 'auto' and finish == 'stop' and unchanged_report(answer):
-                    self.unchanged_suppressed += 1
+                elif kind == 'auto':
+                    self.periodic_stats.completed += 1
+                    if invalid_periodic:
+                        self.periodic_stats.invalid += 1
+                    if suppressed:
+                        self.unchanged_suppressed += 1
+                        self.periodic_stats.suppressed += 1
+                    else:
+                        self.publish_event(EventType.ANALYSIS_COMPLETED, event, epoch)
+                        self.periodic_stats.published += 1
                 else:
                     self.publish_event(EventType.ANALYSIS_COMPLETED, event, epoch)
                 self.pending = None
@@ -2468,6 +2506,28 @@ class Lab:
         self.attention = AttentionSettings(**values)
         self.verify_at = time.monotonic() + self.attention.verify_interval
 
+    def periodic_tick(self) -> bool:
+        """Run one due check under the state lock; return whether inference was submitted."""
+        if not self.frame:
+            return False
+        self.periodic_stats.checked += 1
+        if self.previous_frame is not None:
+            try:
+                self.change_score = frame_difference(self.previous_frame, self.frame)
+            except (ValueError, cv2.error):
+                # A failed comparison is not evidence of an unchanged scene.
+                self.periodic_stats.comparison_errors += 1
+                LOG.warning('Periodic frame comparison failed', exc_info=True)
+            else:
+                if self.settings.changes_only and self.change_score < self.settings.change_threshold:
+                    self.periodic_stats.skipped += 1
+                    return False
+        else:
+            self.change_score = 0.0
+        self.submit('Опиши текущую сцену кратко.', 'auto')
+        self.periodic_stats.submitted += 1
+        return True
+
     def loop(self) -> None:
         next_at = 0.0
         while not self.shutdown.wait(0.05):
@@ -2504,12 +2564,7 @@ class Lab:
                 if time.monotonic() < next_at:
                     continue
                 try:
-                    if self.frame and self.previous_frame:
-                        self.change_score = frame_difference(self.previous_frame, self.frame)
-                        if self.settings.changes_only and self.change_score < self.settings.change_threshold:
-                            next_at = time.monotonic() + self.settings.interval
-                            continue
-                    self.submit('Опиши текущую сцену кратко.', 'auto')
+                    self.periodic_tick()
                     next_at = time.monotonic() + self.settings.interval
                 except RuntimeError as exc:
                     self.error = str(exc)
@@ -2547,7 +2602,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.47', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.50', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -2600,7 +2655,7 @@ def status() -> dict[str, Any]:
                                 'focus_update_ms': round(lab.focus_update_ms, 2),
                                 'multi_update_ms': round(lab.multi_update_ms, 2) if tracker_current else None,
                                 'focus_age_seconds': round(time.monotonic()-lab.focus_sample_at, 3) if lab.focus_sample_at and lab.tracking else None}
-        return {'startup': profile_status(), 'llm': {**lab.llm.packet(), 'state': llm_state, 'last_route': lab.last_command_route}, 'unchanged_suppressed': lab.unchanged_suppressed, 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_config': lab.configured_detection().model_dump(), 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': model_ready, 'model_active': model_active, 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
+        return {'startup': profile_status(), 'llm': {**lab.llm.packet(), 'state': llm_state, 'last_route': lab.last_command_route}, 'unchanged_suppressed': lab.unchanged_suppressed, 'periodic_stats': lab.periodic_stats.packet(), 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_config': lab.configured_detection().model_dump(), 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': model_ready, 'model_active': model_active, 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
 
 
 @app.post('/api/settings')

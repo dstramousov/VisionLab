@@ -252,3 +252,18 @@ Initial control and observation panel.
 - Select MJPEG or YUYV automatically; expose negotiated camera settings in Debug.
 - Keep the existing stop/select/start workflow; retain source identifiers in new camera events and evidence.
 - Recover an empty clarification response without relaxing the command contract.
+
+
+## v0.0.41 -> v0.0.42
+
+- Unified command input with local multilingual detector class commands and existing model routing.
+- Apply detector configuration while sampling; invalidate obsolete results and separate rule cycles.
+- Read-only class display, warm command panel and effective configuration diagnostics.
+
+## v0.0.42 -> v0.0.43
+
+- Unified LLM transport and bounded FIFO for user requests; user tasks precede new automatic language analysis.
+- Resident Qwen command profile, with YOLOE ready and no automatic inference enabled.
+- Frame-independent routing and text dialogue; validated open-vocabulary class updates.
+- Reject malformed, conflicting and known unsafe negation responses; preserve explicit local controls.
+- Add LLM role/queue diagnostics; preserve existing interface and startup preferences.

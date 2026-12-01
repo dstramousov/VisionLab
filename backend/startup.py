@@ -14,7 +14,7 @@ from backend.motion import MotionSettings
 
 LOG = logging.getLogger(__name__)
 BUILTINS = {'camera': 'Только камера', 'detection': 'Детекция',
-            'autonomous': 'Автономное наблюдение'}
+            'autonomous': 'Автономное наблюдение', 'command': 'Командный режим (Qwen + YOLOE)'}
 
 
 class LaunchOptions(BaseModel):

@@ -246,3 +246,17 @@
 - Select MJPEG or YUYV automatically; expose negotiated camera settings in Debug.
 - Keep the existing stop/select/start workflow; retain source identifiers in new camera events and evidence.
 - Recover an empty clarification response without relaxing the command contract.
+
+
+## v0.0.42
+
+- Unified command input with local multilingual detector class commands and existing model routing.
+- Apply detector configuration while sampling; invalidate obsolete results and separate rule cycles.
+- Read-only class display, warm command panel and effective configuration diagnostics.
+
+## v0.0.43
+- Reuse one resident llama-server for all text and visual requests via LLMManager.
+- Add the command-mode launch profile and user request queue (16 pending).
+- Route unknown object names and compound detector commands through Qwen; validate class changes before applying them atomically.
+- Separate text conversation from visual questions; fail closed on invalid JSON, stale jobs and known negation errors.
+- Expose language task role and queue length in /api/status; retain previous startup preferences and UI.

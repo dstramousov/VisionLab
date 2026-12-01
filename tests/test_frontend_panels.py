@@ -89,6 +89,13 @@ class PanelTest(unittest.TestCase):
                             if (testEvents[i].kind === 'question') testEvents.splice(i, 1);
                         }}
                     }}
+                    if (path === '/api/detect/config') {{
+                        const command=JSON.parse(options.body);
+                        window.lastTuning=command;
+                        testStatus.detector_config.request.confidence=command.confidence;
+                        testStatus.detector_config.interval=command.interval;
+                        return {{ok:true,json:async()=>testStatus.detector_config}};
+                    }}
                     if (path === '/api/settings') {{
                         Object.assign(testStatus.settings, JSON.parse(options.body));
                     }}
@@ -167,10 +174,10 @@ class PanelTest(unittest.TestCase):
             self.assertIn('События', page.locator('#events-toggle').inner_text())
             title = page.locator('#chat-title')
             self.assertEqual(title.get_attribute('data-state'), 'ready')
-            self.assertEqual(title.evaluate('el=>getComputedStyle(el).color'), 'rgb(41, 199, 116)')
+            self.assertEqual(title.evaluate('el=>getComputedStyle(el).color'), 'rgb(23, 98, 59)')
             page.evaluate("async()=>{testStatus.model=false;testStatus.model_active=true;await refresh()}")
             self.assertEqual(title.get_attribute('data-state'), 'off')
-            self.assertEqual(title.evaluate('el=>getComputedStyle(el).color'), 'rgb(152, 169, 189)')
+            self.assertEqual(title.evaluate('el=>getComputedStyle(el).color'), 'rgb(81, 72, 58)')
             self.assertEqual(title.get_attribute('title'), 'Модель загружается')
             page.evaluate("async()=>{testStatus.model=false;testStatus.model_active=false;await refresh()}")
             self.assertEqual(title.get_attribute('data-state'), 'off')
@@ -258,7 +265,12 @@ class PanelTest(unittest.TestCase):
             self.assertFalse(page.locator('#events').is_visible())
             self.assertEqual(page.locator('#chat .entry:visible').count(), 2)
             self.assertTrue(page.locator('#text').is_visible())
-            self.assertIsNone(page.locator('#text').get_attribute('placeholder'))
+            self.assertEqual(page.locator('#text').get_attribute('placeholder'), 'Ищи людей и очки…')
+            self.assertEqual(page.locator('#detect-classes').get_attribute('readonly'), '')
+            self.assertEqual(page.locator('#target').count(), 0)
+            page.evaluate("async()=>{testStatus.model=false;testStatus.source_ready=false;await refresh()}")
+            self.assertTrue(page.locator('#question button').is_enabled())
+            page.evaluate("async()=>{testStatus.model=true;testStatus.source_ready=true;await refresh()}")
             self.assertEqual(page.locator('#observations-unread').get_attribute('data-state'), 'read')
             page.locator('#text').fill('Draft')
             page.click('#events-toggle')
@@ -588,9 +600,12 @@ class PanelTest(unittest.TestCase):
             page.check('#quick-auto')
             page.wait_for_function('testStatus.event_rule.enabled && !quickBusy')
             self.assertTrue(page.locator('#quick-yolo').is_disabled())
-            self.assertTrue(page.locator('#detect-interval').is_disabled())
+            self.assertFalse(page.locator('#detect-interval').is_disabled())
             self.assertEqual(page.evaluate('lastRuleCommand.schedule.interval'), .2)
             self.assertEqual(page.evaluate('lastRuleCommand.quiet_seconds'), 5)
+            page.evaluate("async()=>{document.getElementById('detect-interval').value='0.5';await applyDetectorTuning()}")
+            self.assertEqual(page.evaluate('lastTuning.interval'), .5)
+            self.assertTrue(page.evaluate('testStatus.event_rule.enabled'))
             page.evaluate("Object.assign(testStatus.event_rule,{submitted:4,completed:3,failed:0,last_measurement:{counts:{person:0},age_seconds:2.5},last_confirmed:{person:2},cycle:{number:1,submitted:4,completed:3,last:{counts:{person:0}}}});refresh()")
             page.wait_for_function("document.getElementById('rule-summary').textContent.includes('person: 0')")
             page.click('#debug-open')

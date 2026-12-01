@@ -76,6 +76,20 @@ class StartupTest(unittest.TestCase):
         self.assertIsNone(self.lab.rule.schedule)
         self.assertEqual(self.client.get('/api/health').status_code, 200)
 
+    def test_command_profile_starts_engines_without_automatic_inference(self) -> None:
+        """Keep both engines ready but do not arm any automatic work."""
+        self.fake_engines()
+        self.assertEqual(self.client.post('/api/profiles/start', json={'profile_id': 'command'}).status_code, 200)
+        self.wait_for('running')
+        self.assertEqual(self.calls[-3:], ['camera-on', 'model-on', 'detector-on'])
+        self.assertFalse(self.lab.motion.enabled)
+        self.assertFalse(self.lab.auto)
+        self.assertFalse(self.lab.scene_rule_enabled)
+        self.assertIsNone(self.lab.detector_auto)
+        self.assertIsNone(self.lab.rule.schedule)
+        self.assertFalse(self.lab.busy)
+        self.assertEqual(self.lab.profiles.last, 'command')
+
     def test_failed_model_rolls_back(self) -> None:
         self.fake_engines()
         self.lab.model_on.side_effect = RuntimeError('missing weights')
@@ -169,6 +183,7 @@ class StartupBrowserTest(unittest.TestCase):
                   testStatus.camera_active=true;testStatus.model_active=true;testStatus.detector_active=true;
                   testStatus.startup.phase='running';testStatus.startup.active=body.profile_id;
                   testStatus.startup.revision++;testStatus.startup.applied={json.dumps(options)};
+                  testStatus.detector_config=testStatus.startup.applied.schedule;
                 }},400);
               }}
               if(path.endsWith('/stop')){{testStatus.startup.phase='idle';testStatus.startup.active=null;testStatus.camera_active=testStatus.model_active=testStatus.detector_active=false;}}

@@ -25,12 +25,16 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
+from backend.commands import LocalCommand, WORDS, parse_local
 from backend.cameras import CameraCatalog, DEVICE_PATTERN, find_camera, select_format
 from backend.grounding import parse_box
 from backend.visual_prompt import (MAX_CANDIDATES, MAX_TRACK_START_AGE, candidate_image,
                                    normalized_box, parse_selection, selection_prompt)
-from backend.dialog import ROUTER_PROMPT, Command, parse_command, context_messages, direct_question, question_fallback, preserve_follow_intent, scope_command, guard_scope
+from backend.dialog import (Command, context_messages, direct_question, guard_detection,
+                            guard_scope, parse_command, preserve_follow_intent,
+                            question_fallback, router_prompt, scope_command)
 from backend.models import MODELS, catalog
+from backend.llm_manager import LLMManager, DialogueJob
 from backend.detection import DetectionRequest, DetectorSchedule, validate_detections, counts
 from backend.generation import GenerationProfile, default_profile, migrate_generation_defaults, model_prompt, repeated_suffix
 from backend.attention import crop_region, restore_box, overlap
@@ -196,6 +200,7 @@ class Lab:
         self.detector_error = ''
         self.detector_duration = 0.0
         self.detector_auto: DetectorSchedule | None = None
+        self.detector_config: DetectorSchedule | None = None
         self.detector_next = 0.0
         self.multi_tracker = MultiTracker()
         self.multi_update_ms = 0.0
@@ -215,6 +220,7 @@ class Lab:
         self.process: subprocess.Popen | None = None
         self.auto = False
         self.busy = False
+        self.llm = LLMManager(API)
         self.error = ''
         self.duration = 0.0
         self.events: list[dict[str, Any]] = []
@@ -338,7 +344,7 @@ class Lab:
                        'max_tokens': 512, 'temperature': 0.1, 'stream': True,
                        'response_format': {'type': 'json_object'},
                        'chat_template_kwargs': {'enable_thinking': False}}
-            with requests.post(f'{API}/v1/chat/completions', json=payload, timeout=(10, 180), stream=True) as response:
+            with self.llm.stream('event_analysis' if automatic else 'comparison', payload) as response:
                 response.raise_for_status()
                 for line in response.iter_lines(chunk_size=128):
                     if not line.startswith(b'data:'):
@@ -567,6 +573,12 @@ class Lab:
                 self.settings = Settings.model_validate(raw)
             except (OSError, ValueError):
                 LOG.exception('Cannot load saved settings')
+        detector_config_path = DATA / 'detector-config.json'
+        if detector_config_path.exists():
+            try:
+                self.detector_config = DetectorSchedule.model_validate_json(detector_config_path.read_text())
+            except (OSError, ValueError):
+                LOG.warning('Cannot load detector configuration', exc_info=True)
         with sqlite3.connect(DATA / 'observations.sqlite3') as db:
             db.execute('CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, captured TEXT, kind TEXT, question TEXT, answer TEXT, seconds REAL, settings TEXT, frame BLOB)')
             event_archive.initialize(db)
@@ -1185,6 +1197,8 @@ class Lab:
             self.auto = False
             self.cancel_scene_analysis()
             self.model_revision += 1
+            for job in self.llm.cancel():
+                self.dialog_event(job.text, job.stamp, 'Команда отменена: модель выключена.', job.submitted, local=True)
             self.reset_tracking()
             self.focus = None
             self.focus_frame = None
@@ -1319,7 +1333,7 @@ class Lab:
             if self.busy:
                 raise RuntimeError('Анализ уже выполняется')
             if not self.frame or not self.ready():
-                raise RuntimeError('Необходимы кадр и готовая модель')
+                raise RuntimeError('Для смыслового запроса нужны кадр и готовая языковая модель. Команды классов YOLOE доступны без неё.')
             try:
                 configured_prompt = model_prompt(self.settings.model_id)
             except ValueError as exc:
@@ -1418,7 +1432,7 @@ class Lab:
             raw_answer = reasoning = ''
             speed = None
             finish = None
-            with requests.post(f'{API}/v1/chat/completions', json=payload, timeout=(10, 180), stream=True) as response:
+            with self.llm.stream(kind, payload) as response:
                 response.raise_for_status()
                 for line in response.iter_lines(chunk_size=128):
                     if not line.startswith(b'data:'):
@@ -1784,7 +1798,7 @@ class Lab:
                 state = 'ambiguous'
             elif items:
                 annotated = candidate_image(frame, items)
-                response = requests.post(f'{API}/v1/chat/completions', json={
+                response = self.llm.complete('grounding', {
                     'messages': [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': [
                         image_part(annotated), {'type': 'text', 'text': json.dumps({
                             'target': target, 'candidates': [{'index': i, **item} for i, item in enumerate(items, 1)]
@@ -1861,20 +1875,159 @@ class Lab:
             self.tracking_event(prefix + 'Выбранный объект потерян; присутствие неизвестно. '
                                 'Для нового поиска нужна команда пользователя.')
 
+    def configured_detection(self) -> DetectorSchedule:
+        """Return the current schedule or the legacy UI defaults."""
+        return (self.detector_auto or self.rule.schedule or self.detector_config or
+                DetectorSchedule(request=DetectionRequest(
+                    classes=['person', 'dog', 'car', 'bottle', 'cup', 'flower', 'eyeglasses'],
+                    confidence=0.65)))
+
+    def remember_detector_config(self, schedule: DetectorSchedule) -> None:
+        """Persist the current detector settings, not its activation state."""
+        self.detector_config = schedule
+        if not DATA.is_dir():
+            return
+        try:
+            path = DATA / 'detector-config.json'
+            temporary = path.with_suffix('.tmp')
+            temporary.write_text(schedule.model_dump_json(indent=2), encoding='utf-8')
+            temporary.replace(path)
+        except OSError:
+            LOG.warning('Cannot persist detector configuration', exc_info=True)
+
+    def update_detection_config(self, schedule: DetectorSchedule) -> None:
+        """Atomically replace detector parameters without releasing its worker slot."""
+        previous = self.configured_detection()
+        self.remember_detector_config(schedule)
+        if previous == schedule:
+            return
+        self.manual_detection = None
+        self.clear_detection()
+        self.cancel_scene_analysis()
+        if self.rule.schedule is not None:
+            if self.rule.running:
+                self.rule_event('Motion → YOLOE: параметры изменены',
+                                self.rule.cycle.packet() if self.rule.cycle else None)
+                self.rule.begin_cycle()
+            self.rule.schedule = schedule
+            self.rule.last_sample = None
+            self.rule.last_sequence = -1
+            self.rule.submitted = self.rule.completed = self.rule.failed = 0
+        if self.detector_auto is not None:
+            self.detector_auto = schedule
+        self.detector_next = 0.0
+
+    def execute_local(self, command: LocalCommand) -> str:
+        """Execute an explicit local command under the Lab state lock."""
+        schedule = self.configured_detection()
+        if command.action == 'start':
+            if self.rule.schedule is not None or self.detector_auto is not None:
+                return 'YOLOE: автодетекция уже настроена.'
+            if (not self.frame or self.static_image or (self.video_file and not self.video_file.playing)
+                    or not self.detector_ready()):
+                raise RuntimeError('Для автодетекции нужны видеопоток и готовый YOLOE.')
+            self.clear_detection()
+            self.remember_detector_config(schedule)
+            self.detector_auto = schedule
+            self.detector_next = 0.0
+            return 'YOLOE: автодетекция включена.'
+        if command.action == 'stop':
+            self.disarm_rule('Остановлен пользователем')
+            self.detector_auto = None
+            self.manual_detection = None
+            self.clear_detection()
+            return 'YOLOE: автодетекция остановлена. Модель остаётся загруженной.'
+        classes = list(schedule.request.classes)
+        if command.action in ('set', 'search'):
+            classes = list(command.classes)
+        elif command.action == 'add':
+            existing = {WORDS.get(label, label) for label in classes}
+            classes.extend(label for label in command.classes if label not in existing)
+        elif command.action == 'remove':
+            classes = [label for label in classes if WORDS.get(label, label) not in command.classes]
+        if not classes:
+            raise ValueError('Нельзя удалить последний класс. Для остановки используйте «останови автодетекцию».')
+        request = DetectionRequest(classes=classes, confidence=schedule.request.confidence)
+        self.update_detection_config(DetectorSchedule(request=request, interval=schedule.interval))
+        active = self.detector_auto is not None or self.rule.schedule is not None
+        if command.action == 'search' and not active and self.frame and self.detector_ready():
+            if self.static_image or (self.video_file is not None and not self.video_file.playing):
+                self.manual_detection = (request, self.orientation_epoch)
+                return 'YOLOE: поиск на текущем кадре поставлен в очередь: ' + ', '.join(classes)
+            self.detector_auto = self.configured_detection()
+            self.detector_next = 0.0
+            return 'YOLOE: автодетекция включена. Активные классы: ' + ', '.join(classes)
+        return ('YOLOE: активные классы: ' + ', '.join(classes) +
+                ('. Автодетекция продолжится с новыми параметрами.' if active else
+                 '. Настройки применены. Для запуска нужны готовый YOLOE и кадр; на видео используйте «включи автодетекцию».'))
+
     def submit_dialog(self, text: str) -> None:
-        """Reserve inference slot for natural-language command selection."""
+        """Accept a unified input; queue semantic work ahead of background jobs."""
+        with self.lock:
+            start = time.monotonic()
+            stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
+            local = None
+            try:
+                local = parse_local(text)
+            except ValueError as exc:
+                if not self.process or self.process.poll() is not None or self.settings.model_id != 'qwen':
+                    self.dialog_event(text, stamp, 'Команда не выполнена: ' + str(exc), start, local=True)
+                    return
+            model_active = self.process is not None and self.process.poll() is None
+            if local is not None and not self.llm.jobs and not (self.busy and model_active):
+                try:
+                    result = self.execute_local(local)
+                except (ValueError, RuntimeError) as exc:
+                    result = 'Команда не выполнена: ' + str(exc)
+                self.dialog_event(text, stamp, result, start, local=True)
+                return
+            job = DialogueJob(text, self.orientation_epoch, self.model_revision, start, stamp)
+            if self.busy or self.llm.jobs:
+                # A busy server may temporarily report no free slot. Queue by process liveness.
+                if not model_active:
+                    raise RuntimeError('Языковая модель не запущена')
+                self.llm.enqueue(job)
+                return
+            self.begin_dialog(job)
+
+    def service_dialog_queue(self) -> None:
+        """Run the next user request before periodic/event inference."""
+        if self.busy:
+            return
+        job = self.llm.pop()
+        if job is None:
+            return
+        try:
+            if (job.model_revision != self.model_revision or job.source_epoch != self.orientation_epoch
+                    or self.shutdown.is_set()):
+                raise RuntimeError('Состояние изменилось; повторите команду')
+            # A queued exact command stays deterministic and observes preceding updates.
+            try:
+                local = parse_local(job.text)
+            except ValueError:
+                local = None
+            if local is not None:
+                result = self.execute_local(local)
+                self.dialog_event(job.text, job.stamp, result, job.submitted, local=True)
+            else:
+                self.begin_dialog(job)
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.dialog_event(job.text, job.stamp, 'Команда не выполнена: ' + str(exc), job.submitted, local=True)
+
+    def begin_dialog(self, job: DialogueJob) -> None:
+        """Route a request under the Lab lock, without requiring a camera frame."""
+        text = job.text
         if self.settings.model_id != 'qwen' or direct_question(text):
             self.submit(text, 'question', text)
             return
         with self.lock:
-            if self.busy:
-                raise RuntimeError('Анализ уже выполняется')
-            if not self.frame or not self.ready():
-                raise RuntimeError('Необходимы кадр и готовая модель')
+            if not self.ready():
+                raise RuntimeError('Для смыслового запроса нужна готовая языковая модель. Команды классов YOLOE доступны без неё.')
+            prompt = router_prompt()
             self.busy = True
             self.started = time.monotonic()
             self.error = ''
-            stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
+            stamp = job.stamp
             self.pending = {'captured': stamp, 'kind': 'question', 'question': text,
                             'answer': 'Определяю команду…', 'seconds': 0, 'pending': True}
             explicit = scope_command(text)
@@ -1895,20 +2048,26 @@ class Lab:
                 self.pending = None
                 return
             context = {'focus': self.focus, 'tracking': self.tracking, 'auto': self.auto,
-                       'attention_mode': self.attention_mode}
-            messages = [{'role': 'system', 'content': ROUTER_PROMPT},
+                       'attention_mode': self.attention_mode, 'detector_classes': self.configured_detection().request.classes,
+                       'detector_running': self.detector_auto is not None or self.rule.schedule is not None}
+            messages = [{'role': 'system', 'content': prompt},
                         *context_messages(self.events),
                         {'role': 'user', 'content': json.dumps({'state': context, 'request': text}, ensure_ascii=False)}]
             epochs = (self.orientation_epoch, self.track_epoch)
-        threading.Thread(target=self.route_dialog, args=(text, stamp, messages, epochs), daemon=True).start()
+            classes = tuple(self.configured_detection().request.classes)
+            threading.Thread(target=self.route_dialog, args=(text, stamp, messages, epochs,
+                             self.model_revision, classes), daemon=True).start()
 
-    def route_dialog(self, text: str, stamp: str, messages: list, epochs: tuple[int, int]) -> None:
+    def route_dialog(self, text: str, stamp: str, messages: list, epochs: tuple[int, int],
+                     model_revision: int | None = None, classes: tuple[str, ...] | None = None) -> None:
         """Classify the prompt and dispatch only a validated operation."""
         start = time.monotonic()
         handed_off = False
+        if model_revision is None:
+            model_revision = self.model_revision
         try:
-            response = requests.post(f'{API}/v1/chat/completions', json={
-                'messages': messages, 'max_tokens': 1024, 'temperature': 0,
+            response = self.llm.complete('command', {
+                'messages': messages, 'max_tokens': 512, 'temperature': 0,
                 **({'chat_template_kwargs': {'enable_thinking': False}} if self.settings.model_id == 'qwen' else {}),
                 'response_format': {'type': 'json_object'},
                 'stream': False}, timeout=(10, 90))
@@ -1926,7 +2085,7 @@ class Lab:
                         raise ValueError('Маршрутизация: достигнут лимит генерации')
                     raise ValueError(f'Маршрутизация не завершена ({finish})')
                 answer, _ = split_reasoning(choice['message'].get('content') or '', '')
-                command = guard_scope(preserve_follow_intent(parse_command(answer), text), text)
+                command = guard_detection(guard_scope(preserve_follow_intent(parse_command(answer), text), text), text)
                 if command.action in ('find', 'track'):
                     raise ValueError('Для направленного поиска требуется класс YOLOE')
             except ValueError:
@@ -1936,8 +2095,12 @@ class Lab:
                 LOG.warning('Invalid route for visual question; using read-only inference')
                 command = Command(action='ask')
             with self.lock:
-                if epochs != (self.orientation_epoch, self.track_epoch) or not self.frame or not self.ready():
+                if (epochs != (self.orientation_epoch, self.track_epoch) or model_revision != self.model_revision
+                        or not self.ready()):
                     raise RuntimeError('Состояние изменилось; повторите команду')
+                if (command.action in ('set_detection', 'search_detection', 'update_detection') and classes is not None
+                        and classes != tuple(self.configured_detection().request.classes)):
+                    raise RuntimeError('Классы детекции изменились; повторите команду')
                 # Hand off under the same lock, so the background loop cannot steal the slot.
                 try:
                     result = self.execute_dialog(command, text)
@@ -1962,12 +2125,15 @@ class Lab:
                     self.busy = False
                     self.pending = None
 
-    def dialog_event(self, text: str, stamp: str, answer: str, start: float) -> None:
+    def dialog_event(self, text: str, stamp: str, answer: str, start: float, *, local: bool = False) -> None:
         """Record a confirmed command result in dialogue history."""
         elapsed = time.monotonic() - start
-        self.duration = elapsed
+        if not local:
+            self.duration = elapsed
         event = {'captured': stamp, 'kind': 'question', 'question': text,
                  'answer': answer, 'seconds': round(elapsed, 2), 'reasoning': ''}
+        if local:
+            event['executor'] = 'local'
         self.append_event(event)
         if self.settings.save_observations:
             try:
@@ -1980,6 +2146,12 @@ class Lab:
     def execute_dialog(self, command: Command, text: str) -> str | None:
         """Dispatch an allowlisted command while holding the state lock."""
         action = command.action
+        if action == 'dialogue':
+            history = context_messages(self.events)
+            threading.Thread(target=self.infer_dialogue, args=(text, history, self.model_revision), daemon=True).start()
+            return None
+        if action in ('update_detection', 'set_detection', 'search_detection', 'detection_on', 'detection_off'):
+            return self.execute_detection_command(command)
         if action == 'ask':
             self.busy = False
             self.submit(text, 'question', text)
@@ -2031,6 +2203,8 @@ class Lab:
             self.live_revision += 1
             return 'Фокус снят, отслеживание остановлено.'
         if action == 'auto_on':
+            if not self.frame:
+                raise RuntimeError('Для автоанализа нужен видеопоток')
             if self.static_image or (self.video_file and not self.video_file.playing):
                 raise RuntimeError('Для автоанализа нужна камера или воспроизводимое видео')
             if self.tracking:
@@ -2052,6 +2226,57 @@ class Lab:
             return 'Показан кадр поиска.' if action == 'search_view' else 'Показано живое видео.'
         return command.message
 
+    def infer_dialogue(self, text: str, history: list[dict[str, str]], model_revision: int) -> None:
+        """Answer a nonvisual question with no camera payload or command execution."""
+        start = time.monotonic()
+        stamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
+        try:
+            response = self.llm.complete('dialogue', {
+                'messages': [{'role': 'system', 'content': 'You are VisionLab, a local assistant. Reply in the user language. Do not claim to see a frame or execute commands in this role.'},
+                             *history, {'role': 'user', 'content': text}],
+                'max_tokens': 256, 'temperature': 0.4, 'stream': False,
+                'chat_template_kwargs': {'enable_thinking': False}}, timeout=(10, 90))
+            response.raise_for_status()
+            choice = response.json()['choices'][0]
+            if choice.get('finish_reason') != 'stop':
+                raise ValueError('Незавершённый ответ диалога')
+            answer, _ = split_reasoning(choice['message'].get('content') or '', '')
+            if not answer.strip():
+                raise ValueError('Пустой ответ диалога')
+        except Exception as exc:
+            answer = 'Ответ не получен: ' + str(exc)
+        finally:
+            with self.lock:
+                if model_revision == self.model_revision:
+                    self.dialog_event(text, stamp, answer, start)
+                self.busy = False
+                self.pending = None
+
+    def execute_detection_command(self, command: Command) -> str:
+        """Apply a validated class delta atomically, preserving detector settings."""
+        if command.action in ('detection_on', 'detection_off'):
+            return self.execute_local(LocalCommand('start' if command.action == 'detection_on' else 'stop'))
+        schedule = self.configured_detection()
+        # Map known synonyms, preserving open-vocabulary labels and qualifiers.
+        def normalize(label: str) -> str:
+            return WORDS.get(label, label)
+
+        added = list(dict.fromkeys(normalize(label) for label in command.add))
+        removed = {normalize(label) for label in command.remove}
+        if set(added) & removed:
+            raise ValueError('Противоречивые классы детекции')
+        if command.action in ('set_detection', 'search_detection'):
+            return self.execute_local(LocalCommand('search' if command.action == 'search_detection' else 'set', tuple(added)))
+        current = list(schedule.request.classes)
+        classes = [label for label in current if normalize(label) not in removed]
+        existing = {normalize(label) for label in classes}
+        classes.extend(label for label in added if label not in existing)
+        if not classes:
+            raise ValueError('Нельзя удалить последний класс. Для остановки используйте «останови автодетекцию».')
+        request = DetectionRequest(classes=classes, confidence=schedule.request.confidence)
+        self.update_detection_config(DetectorSchedule(request=request, interval=schedule.interval))
+        return 'YOLOE: настроенные классы: ' + ', '.join(classes) + '. Режим детекции не изменён.'
+
     def apply_dialog_options(self, command: Command) -> None:
         """Apply only provided attention settings."""
         values = self.attention.model_dump()
@@ -2067,6 +2292,9 @@ class Lab:
         while not self.shutdown.wait(0.05):
             with self.lock:
                 self.schedule_detector()
+                self.service_dialog_queue()
+                if self.llm.jobs:
+                    continue
                 if self.video_file is not None and not self.video_file.playing:
                     continue
                 if (self.tracking and self.focus and not self.busy and not self.auto
@@ -2138,7 +2366,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.41', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.43', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -2178,6 +2406,9 @@ def status() -> dict[str, Any]:
     cpu = psutil.cpu_percent(interval=None)
     cameras = lab.cameras.list()
     with lab.lock:
+        model_ready = lab.ready()
+        model_active = bool(lab.process and lab.process.poll() is None)
+        llm_state = ('busy' if lab.busy else 'idle') if model_ready else ('loading' if model_active else 'off')
         tracker_current = (lab.multi_tracking_enabled and lab.detector_auto is not None
                            and lab.frame is not None and lab.multi_tracker.sequence == lab.frame_sequence)
         tracking_diagnostics = {'state': 'recent' if tracker_current else 'unavailable',
@@ -2188,7 +2419,7 @@ def status() -> dict[str, Any]:
                                 'focus_update_ms': round(lab.focus_update_ms, 2),
                                 'multi_update_ms': round(lab.multi_update_ms, 2) if tracker_current else None,
                                 'focus_age_seconds': round(time.monotonic()-lab.focus_sample_at, 3) if lab.focus_sample_at and lab.tracking else None}
-        return {'startup': profile_status(), 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
+        return {'startup': profile_status(), 'llm': {**lab.llm.packet(), 'state': llm_state}, 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'detector_config': lab.configured_detection().model_dump(), 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': model_ready, 'model_active': model_active, 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
 
 
 @app.post('/api/settings')
@@ -2301,6 +2532,24 @@ def detect(value: DetectionRequest) -> dict[str, bool]:
     return {'ok': True}
 
 
+class DetectorTuning(BaseModel):
+    """Update numerical parameters without overwriting the selected classes."""
+
+    confidence: float = Field(ge=0.05, le=0.95)
+    interval: float = Field(ge=0.1, le=60)
+
+
+@app.post('/api/detect/config')
+def detector_config(value: DetectorTuning) -> dict[str, Any]:
+    """Apply new numerical parameters to the current schedule atomically."""
+    with lab.lock:
+        current = lab.configured_detection()
+        schedule = DetectorSchedule(request=DetectionRequest(
+            classes=current.request.classes, confidence=value.confidence), interval=value.interval)
+        lab.update_detection_config(schedule)
+        return schedule.model_dump()
+
+
 @app.post('/api/detect/auto')
 def detector_auto(value: DetectorSchedule) -> dict[str, bool]:
     """Enable periodic sampling only for an active video source."""
@@ -2310,6 +2559,7 @@ def detector_auto(value: DetectorSchedule) -> dict[str, bool]:
         lab.disarm_rule("Остановлен: ручная автодетекция")
         lab.manual_detection = None
         lab.clear_detection()
+        lab.remember_detector_config(value)
         lab.detector_auto = value
         lab.detector_next = 0.0
     return {'ok': True}
@@ -2366,6 +2616,7 @@ def motion_rule(value: RuleCommand) -> dict[str, bool]:
         if lab.detector_auto or lab.detector_busy:
             raise HTTPException(409, 'Остановите ручную автодетекцию и дождитесь запроса')
         lab.clear_detection()
+        lab.remember_detector_config(value.schedule)
         lab.rule.arm(value.schedule, lab.orientation_epoch, value.quiet_seconds, lab.motion.active)
         lab.cancel_scene_analysis()
         lab.scene_rule_enabled = value.analyze_changes
@@ -2525,7 +2776,7 @@ def focus_frame() -> Response:
 def clear_dialog() -> dict[str, bool]:
     """Clear session dialogue and router context, preserving observation records."""
     with lab.lock:
-        if lab.busy and lab.pending and lab.pending.get('kind') == 'question':
+        if lab.llm.jobs or (lab.busy and lab.pending and lab.pending.get('kind') == 'question'):
             raise HTTPException(409, 'Дождитесь завершения диалога')
         lab.events = [event for event in lab.events if event.get('kind') != 'question']
     return {'ok': True}
@@ -2782,14 +3033,16 @@ def resolve_profile(key: str) -> SavedProfile:
     """Resolve built-in defaults against local camera and storage preferences."""
     if key in BUILTINS:
         value = lab.settings.model_copy(deep=True)
-        if key == 'autonomous':
+        if key in ('autonomous', 'command'):
             generation = (GenerationProfile(**{k: getattr(value, k) for k in GenerationProfile.model_fields})
                           if value.model_id == 'qwen' else value.generation_profiles.get('qwen', default_profile('qwen')))
             value = value.model_copy(update={**generation.model_dump(), 'model_id': 'qwen',
-                                             'thinking': False, 'sensor_fusion': True})
-        options = LaunchOptions(language=key == 'autonomous', motion=key != 'camera',
-                                detector={'camera': 'off', 'detection': 'continuous', 'autonomous': 'event'}[key],
+                                             'thinking': False, 'sensor_fusion': key == 'autonomous'})
+        options = LaunchOptions(language=key in ('autonomous', 'command'), motion=key in ('detection', 'autonomous'),
+                                detector={'camera': 'off', 'detection': 'continuous', 'autonomous': 'event', 'command': 'ready'}[key],
                                 analyze_changes=key == 'autonomous')
+        if key == 'command':
+            options.schedule = lab.configured_detection().model_copy(deep=True)
         return SavedProfile(name=BUILTINS[key], settings=value, options=options, attention=lab.attention)
     if key not in lab.profiles.profiles:
         raise HTTPException(404, 'Профиль не найден')
@@ -2833,6 +3086,7 @@ def apply_profile(key: str, profile: SavedProfile) -> None:
         lab.attention = profile.attention
         lab.multi_tracking_enabled = options.tracking
         lab.motion.settings = options.motion_settings
+        lab.remember_detector_config(options.schedule)
     with lab.launch.lock:
         lab.launch.applied = options.model_dump()
         lab.launch.revision += 1

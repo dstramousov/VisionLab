@@ -321,3 +321,18 @@ header { justify-content:space-between; flex-wrap:nowrap; gap:6px 16px; }
 #focus-overlay[hidden] { display: none; }
 #focus-overlay rect { fill: none; stroke: #65e39a; stroke-width: 3; }
 #focus-overlay polyline { fill: none; stroke: #5dcaff; stroke-width: 2; }
+
+/* Unified command surface, deliberately distinct from sensor controls. */
+#dialog-panel {background:#e1d3b8;color:#322b22;border-color:#bba47e;color-scheme:light;}
+#dialog-panel .panel-toggle {background:#d5c19d;color:#30271e;border-color:#bba47e;}
+#dialog-panel #chat-title {color:#51483a;}
+#dialog-panel #chat-title[data-state="ready"] {color:#17623b;}
+#dialog-panel .toolbar-action,#dialog-panel #question button {background:#60503d;color:#fff8ea;border-color:#796247;}
+#dialog-panel #question textarea {background:#fff8e9;color:#30271e;border-color:#ad9879;}
+#dialog-panel #chat .message-user {background:#c6d9e6;color:#243746;border-color:#9eb6c8;}
+#dialog-panel #chat .message-model {background:#f6eddc;color:#30271e;border-color:#baa88a;}
+#dialog-panel .message-head,#dialog-panel .entry small {color:#635643;}
+#dialog-panel .message-copy {background:#e0d1b6;color:#30271e;border-color:#bba47e;}
+#dialog-panel .entry details {color:#745222;}
+#dialog-panel .copy-feedback {color:#235f46;}
+#detect-classes[readonly] {cursor:default;color:var(--muted);}

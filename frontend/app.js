@@ -10,19 +10,61 @@ async function api(path, body) {
 function actionButton(id, active, on, off, a, b) {
   const el=$(id); el.textContent=active?off:on; el.dataset.action=active?b:a; el.classList.toggle('active',active);
 }
+let cameraCatalogKey = '', cameraEditing = false;
+function cameraFor(s, id) {
+  return (s.camera_devices || []).find(c=>c.id===id || c.device===id);
+}
+function cameraModes(camera, preferred) {
+  const modes = camera?.modes?.length ? camera.modes : [preferred];
+  const sizes = [...new Set(modes.map(m=>`${m.width}x${m.height}`))];
+  const requested = `${preferred.width}x${preferred.height}`;
+  const size = sizes.includes(requested) ? requested : sizes.includes('640x480') ? '640x480' : sizes[0];
+  $('resolution').replaceChildren(...sizes.map(v=>new Option(v,v)));
+  $('resolution').value=size;
+  const rates = [...new Set(modes.filter(m=>`${m.width}x${m.height}`===size).map(m=>m.fps))].sort((a,b)=>a-b);
+  $('fps').replaceChildren(...rates.map(v=>new Option(String(v),String(v))));
+  $('fps').value=String(rates.includes(Number(preferred.fps))?preferred.fps:rates.includes(30)?30:rates[0]);
+}
+function renderCameras(s, force=false) {
+  if(cameraEditing && !force)return;
+  const devices=s.camera_devices||[], selected=cameraFor(s,s.settings.camera);
+  const key=JSON.stringify([devices,s.settings.camera,s.settings.width,s.settings.height,s.settings.fps]);
+  if(!force && key===cameraCatalogKey)return;
+  cameraCatalogKey=key;
+  const options=devices.map(c=>new Option(c.name,c.id));
+  if(!selected)options.unshift(new Option(devices.length?'Выбранная камера недоступна':'Камеры не обнаружены',s.settings.camera));
+  $('camera').replaceChildren(...options);
+  // Retain the saved device instead of silently switching when USB is removed.
+  $('camera').value=selected?.id||s.settings.camera;
+  cameraModes(selected,s.settings);
+}
+async function changeCameraMode() {
+  if(cameraEditing||!currentStatus||currentStatus.camera_active)return;
+  const s=currentStatus, camera=cameraFor(s,$('camera').value);
+  const [width,height]=$('resolution').value.split('x').map(Number);
+  cameraModes(camera,{width,height,fps:Number($('fps').value)});
+  if(!camera?.modes?.length){$('error').textContent=camera?.error||'Камера недоступна';return;}
+  cameraEditing=true;
+  for(const id of ['camera','resolution','fps','cam','launch-start']) $(id).disabled=true;
+  try {
+    await save();
+    $('error').textContent='';
+  } catch(e) { $('error').textContent=e.message; }
+  finally {cameraEditing=false; cameraCatalogKey=''; await refreshAfterAction();}
+}
+for(const id of ['camera','resolution','fps']) $(id).onchange=changeCameraMode;
 function loadSettings(s) {
   $('model_id').replaceChildren(...s.models.filter(m=>m.id!=='yoloe').map(m=>{const o=new Option(m.name+(m.supported?(m.installed?'':' — нет весов'):' — позже'),m.id);o.disabled=!m.supported||!m.installed;return o;}));
   $('model_id').value=s.settings.model_id;
   $('thinking-control').hidden=s.settings.model_id!=='qwen';
   $('fusion-control').hidden=s.settings.model_id!=='qwen';
-  $('camera').replaceChildren(...[...new Set([s.settings.camera,...s.devices])].map(v=>new Option(v,v)));
-  $('camera').value=s.settings.camera; $('resolution').value=`${s.settings.width}x${s.settings.height}`;
-  for(const k of ['fps','interval','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
+  renderCameras(s,true);
+  for(const k of ['interval','max_tokens','temperature','change_threshold','repeat_penalty','repeat_last_n']) $(k).value=s.settings[k];
   for(const k of ['save_observations','save_frames','save_motion_frames','changes_only','mirror','vertical_flip','thinking','sensor_fusion']) $(k).checked=s.settings[k];
 }
 function settingsBody() {
   const [width,height]=$('resolution').value.split('x').map(Number);
-  return {model_id:$('model_id').value,camera:$('camera').value,width,height,fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),thinking:$('thinking').checked,sensor_fusion:$('sensor_fusion').checked,mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked};
+  return {model_id:$('model_id').value,camera:currentStatus?.camera_active?currentStatus.settings.camera:$('camera').value,width:currentStatus?.camera_active?currentStatus.settings.width:width,height:currentStatus?.camera_active?currentStatus.settings.height:height,fps:currentStatus?.camera_active?currentStatus.settings.fps:Number($('fps').value),interval:Number($('interval').value),save_observations:$('save_observations').checked,save_frames:$('save_frames').checked,save_motion_frames:$('save_motion_frames').checked,changes_only:$('changes_only').checked,change_threshold:Number($('change_threshold').value),max_tokens:Number($('max_tokens').value),temperature:Number($('temperature').value),repeat_penalty:Number($('repeat_penalty').value),repeat_last_n:Number($('repeat_last_n').value),thinking:$('thinking').checked,sensor_fusion:$('sensor_fusion').checked,mirror:$('mirror').checked,vertical_flip:$('vertical_flip').checked};
 }
 async function save() { await api('settings',settingsBody()); }
 // Panel preference is browser-local; neither switch changes the backend session.
@@ -578,8 +620,11 @@ async function refresh() {
   try {
     const s=await api('status'); if(!initialized){loadSettings(s);$('trajectory').checked=s.attention.trajectory;$('verify-interval').value=String(s.attention.verify_interval);initialized=true;}
     actionButton('cam',s.camera_active,'Включить камеру','Выключить камеру','camera-on','camera-off');
+    $('cam').disabled=cameraEditing;
     actionButton('model',s.model_active,'Включить модель','Выключить модель','model-on','model-off');
     currentStatus = s;
+    renderCameras(s);
+    for(const id of ['camera','resolution','fps']) $(id).disabled=s.camera_active||cameraEditing;
     renderLaunch(s);
     if(!modeSwitching && (s.static_image||s.video_file) && workspaceMode!=='photo') setMode('photo');
     else if(!modeSwitching && s.camera_active && workspaceMode!=='video') setMode('video');
@@ -1172,7 +1217,7 @@ function diagnosticPacket(s) {
       detector_error: s.detector_error, backend: 'online',
     },
     dispatcher: s.event_rule || {},
-    sensors: {motion: s.motion, yoloe: s.detection, tracking: s.tracking_diagnostics,
+    sensors: {cameras: s.camera_devices, camera_actual: s.camera_actual, motion: s.motion, yoloe: s.detection, tracking: s.tracking_diagnostics,
       focus: s.focus, focus_tracking: s.tracking, detector_fps: s.detector_fps,
       tracker_fps: s.tracker_fps, last_fusion: s.last_fusion},
     memory: s.scene_memory || {state: 'unavailable'},
@@ -1241,6 +1286,9 @@ function renderDebugCards(packet) {
     debugCard(target,'Последний цикл',[['Номер',c?.number],['Выполнено',c?.completed],['Отправлено',c?.submitted],['Ошибки',c?.failed],['Незавершено / отброшено',c?.unaccepted],['Последнее измерение',c?.last?debugCounts(c.last.counts):'Нет успешных измерений'],['Минимум',debugCounts(c?.minimum)],['Максимум',debugCounts(c?.maximum)]],true);
   } else if(debugTab==='sensors') {
     const m=data.motion, y=data.yoloe, t=data.tracking, f=data.last_fusion;
+    debugTable(target,'Камеры V4L2',['Название','Устройство','ID','USB ID','Драйвер','Режимов','Ошибка'],(data.cameras||[]).map(c=>[c.name,c.device,c.id,c.usb_id,c.driver,c.modes.map(m=>`${m.width}×${m.height} @ ${m.fps} ${m.format}`).join(' · '),c.error]));
+    const cam=data.camera_actual;
+    debugCard(target,'Активная камера',[['Название',cam?.name],['ID',cam?.id],['Формат',cam?.format],['Размер',cam?`${cam.width} × ${cam.height}`:null],['FPS драйвера',cam?.fps]]);
     debugCard(target,'Motion · OpenCV',[['Включён',m?.enabled],['Движение',m?.active],['Изменение, %',m?.intensity],['Областей',m?.boxes?.length],['Номер измерения',m?.sample_sequence]]);
     debugCard(target,'YOLOE · последнее измерение',[['Кадр',y?.captured],['Количество',debugCounts(y?.counts)],['Порог',y?.confidence],['Время, сек.',y?.seconds],['Устройство',y?.device],['FPS детектора',data.detector_fps]]);
     debugTable(target,'Рамки YOLOE',['Класс','Уверенность, %','XYXY (0–1)'],(y?.detections||[]).map(o=>[o.label,Math.round(o.confidence*1000)/10,o.box]));
@@ -1397,7 +1445,7 @@ function renderLaunch(s) {
   $('launch-profile').disabled=transitioning||active||launchRequest;
   $('launch-start').textContent=active?'■ Стоп':'▶ Старт';
   $('launch-start').classList.toggle('active',active);
-  $('launch-start').disabled=transitioning||launchRequest;
+  $('launch-start').disabled=transitioning||launchRequest||cameraEditing;
   $('launch-stop').hidden=active||(!running&&!transitioning);
   $('launch-stop').disabled=launchRequest||state.phase==='stopping'||(!running&&state.phase!=='starting');
   $('launch-manage').disabled=transitioning||launchRequest;

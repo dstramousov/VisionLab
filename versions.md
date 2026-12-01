@@ -245,3 +245,10 @@ Initial control and observation panel.
 - Support explicit ALL, INCLUDE, EXCLUDE and NONE attention modes; retain background observations.
 - Keep exclusion conservative and expose mode and pending job in Debug.
 - Accept harmless clear messages without executing generated prose.
+
+## v0.0.40 -> v0.0.41
+
+- Discover V4L2 capture devices with friendly names, persistent aliases and discrete modes.
+- Select MJPEG or YUYV automatically; expose negotiated camera settings in Debug.
+- Keep the existing stop/select/start workflow; retain source identifiers in new camera events and evidence.
+- Recover an empty clarification response without relaxing the command contract.

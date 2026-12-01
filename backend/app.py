@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
+from backend.cameras import CameraCatalog, DEVICE_PATTERN, find_camera, select_format
 from backend.grounding import parse_box
 from backend.visual_prompt import (MAX_CANDIDATES, MAX_TRACK_START_AGE, candidate_image,
                                    normalized_box, parse_selection, selection_prompt)
@@ -87,10 +88,10 @@ class Settings(BaseModel):
     """Validated camera and observation settings."""
 
     model_id: str = Field(default="qwen", pattern=r"^(qwen|smol500|smol22)$")
-    camera: str = Field(pattern=r'^/dev/video[0-9]+$')
-    width: int = Field(ge=320, le=640)
-    height: int = Field(ge=240, le=480)
-    fps: int = Field(ge=15, le=60)
+    camera: str = Field(pattern=DEVICE_PATTERN, max_length=512)
+    width: int = Field(ge=160, le=4096)
+    height: int = Field(ge=120, le=2160)
+    fps: float = Field(ge=1, le=240)
     interval: float = Field(ge=1, le=60)
     prompt: str = Field(default_factory=lambda: model_prompt("qwen"), min_length=1, max_length=4000)
     save_observations: bool = True
@@ -175,6 +176,8 @@ class Lab:
         self.previous_frame: bytes | None = None
         self.change_score = 0.0
         self.lock = threading.RLock()
+        self.cameras = CameraCatalog()
+        self.camera_actual: dict[str, Any] | None = None
         self.camera_thread: threading.Thread | None = None
         self.camera_stop = threading.Event()
         self.shutdown = threading.Event()
@@ -240,11 +243,15 @@ class Lab:
 
     def append_event(self, event: dict[str, Any]) -> None:
         """Append to the bounded session journal under the state lock."""
+        if 'camera_id' not in event and self.camera_actual and not self.static_image and self.video_file is None:
+            event['camera_id'] = self.camera_actual['id']
         self.events = (self.events + [event])[-100:]
 
     def publish_event(self, kind: EventType, event: dict[str, Any],
                       epoch: int | None = None) -> dict[str, Any]:
         """Deliver a structured event to the journal without starting inference."""
+        if epoch is not None and epoch != self.orientation_epoch:
+            event.setdefault('camera_id', None)
         return self.dispatcher.publish(VisualEvent(kind, self.orientation_epoch if epoch is None else epoch, event))
 
     def rule_clock(self) -> float:
@@ -637,6 +644,8 @@ class Lab:
             metadata = {'captured': stamp, 'source': 'video' if self.video_file else 'camera',
                         'sequence': self.frame_sequence, 'boxes': [list(box) for box in self.motion.boxes],
                         'intensity': self.motion.intensity, 'size': [image.shape[1], image.shape[0]]}
+            if self.camera_actual and self.video_file is None:
+                metadata['camera_id'] = self.camera_actual['id']
             if self.video_file is not None:
                 metadata.update(video_frame=self.video_file.index, video_position=now)
             sample = EvidenceFrame(self.frame, metadata)
@@ -681,6 +690,7 @@ class Lab:
                 LOG.exception('Cannot save motion event')
 
     def camera_on(self) -> None:
+        devices = self.cameras.list()
         with self.lock:
             if self.camera_thread and self.camera_thread.is_alive():
                 return
@@ -700,7 +710,14 @@ class Lab:
             self.focus_frame = None
             self.reset_tracking()
             self.camera_stop.clear()
+            self.camera_actual = None
             self.error = ''
+            camera = find_camera(devices, self.settings.camera)
+            if camera is not None and self.settings.camera != camera['id']:
+                self.settings = self.settings.model_copy(update={'camera': camera['id']})
+                temp = DATA / 'settings.tmp'
+                temp.write_text(self.settings.model_dump_json(indent=2))
+                temp.replace(DATA / 'settings.json')
             settings = self.settings.model_copy()
             self.camera_thread = threading.Thread(target=self.capture, args=(settings,), daemon=True)
             self.camera_thread.start()
@@ -807,13 +824,24 @@ class Lab:
         wakeup = None
         try:
             if playback is None:
-                cap = cv2.VideoCapture(settings.camera, cv2.CAP_V4L2)
+                camera = find_camera(self.cameras.list(force=True), settings.camera)
+                if camera is None:
+                    raise RuntimeError('Выбранная камера не подключена')
+                fmt = select_format(camera, settings.width, settings.height, settings.fps)
+                cap = cv2.VideoCapture(camera['id'], cv2.CAP_V4L2)
                 if not cap.isOpened():
-                    raise RuntimeError('Не удалось открыть камеру')
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'YUYV'))
+                    raise RuntimeError(f"Не удалось открыть камеру: {camera['name']} (права доступа или занята)")
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fmt))
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, settings.width)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, settings.height)
                 cap.set(cv2.CAP_PROP_FPS, settings.fps)
+                actual_format = int(cap.get(cv2.CAP_PROP_FOURCC))
+                with self.lock:
+                    self.camera_actual = {**{key: camera[key] for key in ('id', 'name', 'device')},
+                                          'format': ''.join(chr((actual_format >> (8*i)) & 255) for i in range(4)),
+                                          'width': int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                                          'height': int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                                          'fps': cap.get(cv2.CAP_PROP_FPS)}
             count, start = 0, time.monotonic()
             last_history = 0.0
             worker_stop = threading.Event()
@@ -910,6 +938,9 @@ class Lab:
                         self.close_video()
                 else:
                     self.disarm_rule("Остановлен: камера недоступна")
+                    if not self.camera_stop.is_set():
+                        self.orientation_epoch += 1
+                    self.previous_frame = None
                     self.manual_detection = None
                     self.frame = None
                     self.motion.enabled = False
@@ -921,6 +952,7 @@ class Lab:
                     self.reset_tracking()
                     self.focus = None
                     self.focus_frame = None
+                    self.camera_actual = None
 
     def focus_worker_loop(self, stop: threading.Event, wakeup: threading.Event) -> None:
         """Run single-object CSRT outside capture, at most 10 Hz after replay."""
@@ -1052,6 +1084,10 @@ class Lab:
             self.frame = None
         if self.camera_thread:
             self.camera_thread.join(timeout=2)
+        with self.lock:
+            if not self.camera_thread or not self.camera_thread.is_alive():
+                self.camera_actual = None
+                self.fps = 0
 
     def ready(self) -> bool:
         if not self.process:
@@ -1469,6 +1505,8 @@ class Lab:
             event_kind = 'question' if chat_text is not None else kind
             event_text = chat_text if chat_text is not None else text
             event = {'captured': stamp, 'kind': event_kind, 'question': event_text, 'answer': answer, 'reasoning': thought, 'finish': finish, 'model_id': settings.model_id, 'tokens_per_second': speed, 'seconds': round(elapsed, 2)}
+            if epoch != self.orientation_epoch:
+                event['camera_id'] = None
             if kind == 'auto':
                 with self.lock:
                     if not self.camera_stop.is_set() and epoch == self.orientation_epoch:
@@ -1895,8 +1933,7 @@ class Lab:
                 if not question_fallback(text):
                     raise
                 # Never repair or execute the rejected command. Use the original question.
-                LOG.warning('Invalid route for visual question; using read-only inference',
-                            exc_info=True)
+                LOG.warning('Invalid route for visual question; using read-only inference')
                 command = Command(action='ask')
             with self.lock:
                 if epochs != (self.orientation_epoch, self.track_epoch) or not self.frame or not self.ready():
@@ -1911,7 +1948,10 @@ class Lab:
                 if not handed_off:
                     self.dialog_event(text, stamp, result, start)
         except Exception as exc:
-            LOG.exception('Dialogue routing failed')
+            if isinstance(exc, (ValueError, RuntimeError)):
+                LOG.warning('Dialogue routing rejected: %s', type(exc).__name__)
+            else:
+                LOG.exception('Dialogue routing failed')
             with self.lock:
                 message = ('Модель вернула некорректную команду. Уточните запрос.'
                            if isinstance(exc, ValueError) and hasattr(exc, 'errors') else str(exc))
@@ -1928,7 +1968,7 @@ class Lab:
         self.duration = elapsed
         event = {'captured': stamp, 'kind': 'question', 'question': text,
                  'answer': answer, 'seconds': round(elapsed, 2), 'reasoning': ''}
-        self.events = (self.events + [event])[-100:]
+        self.append_event(event)
         if self.settings.save_observations:
             try:
                 with sqlite3.connect(DATA / 'observations.sqlite3') as db:
@@ -2098,7 +2138,7 @@ async def lifespan(app: FastAPI):
             lab.detector_off()
 
 
-app = FastAPI(title='VisionLab', version='0.0.40', lifespan=lifespan)
+app = FastAPI(title='VisionLab', version='0.0.41', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -2136,6 +2176,7 @@ def status() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError, IndexError):
         gpu = '—'
     cpu = psutil.cpu_percent(interval=None)
+    cameras = lab.cameras.list()
     with lab.lock:
         tracker_current = (lab.multi_tracking_enabled and lab.detector_auto is not None
                            and lab.frame is not None and lab.multi_tracker.sequence == lab.frame_sequence)
@@ -2147,14 +2188,17 @@ def status() -> dict[str, Any]:
                                 'focus_update_ms': round(lab.focus_update_ms, 2),
                                 'multi_update_ms': round(lab.multi_update_ms, 2) if tracker_current else None,
                                 'focus_age_seconds': round(time.monotonic()-lab.focus_sample_at, 3) if lab.focus_sample_at and lab.tracking else None}
-        return {'startup': profile_status(), 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': sorted(str(p) for p in Path('/dev').glob('video[0-9]*'))}
+        return {'startup': profile_status(), 'cpu_percent': cpu, 'tracking_diagnostics': tracking_diagnostics, 'camera': lab.frame is not None and not lab.static_image and lab.video_file is None, 'video_file': lab.video_file.state() if lab.video_file else None, 'source_ready': lab.frame is not None, 'static_image': lab.static_image, 'photo_size': lab.photo_size if lab.static_image else None, 'models': catalog(lab.root), 'detection': lab.detection, 'detector_ready': lab.detector_ready(), 'detector_active': bool(lab.detector_process and lab.detector_process.poll() is None), 'detector_busy': lab.detector_busy, 'detector_auto': lab.detector_auto is not None, 'event_rule': lab.rule_status(), 'detector_error': lab.detector_error, 'detector_duration': round(lab.detector_duration, 2), 'detector_fps': round(sum(time.monotonic()-t <= 2 for t in lab.detector_samples)/2, 1) if lab.detector_auto else 0, 'motion': lab.motion.packet(), 'multi_tracking_enabled': lab.multi_tracking_enabled, 'tracker_fps': round(lab.multi_tracker.fps, 1) if lab.multi_tracking_enabled and lab.detector_auto and (not lab.video_file or lab.video_file.playing) else 0, 'source_epoch': lab.orientation_epoch, 'tokens_per_second': lab.tokens_per_second, 'camera_active': bool(lab.camera_thread and lab.camera_thread.is_alive()), 'model': lab.ready(), 'model_active': bool(lab.process and lab.process.poll() is None), 'auto': lab.auto, 'busy': lab.busy, 'fps': round(lab.fps, 1), 'error': lab.error, 'duration': round(lab.duration, 2), 'ram': round(psutil.virtual_memory().available / 1024**3, 1), 'gpu': gpu, 'last_time': lab.last_time, 'last_fusion': lab.last_fusion, 'last_structured': lab.last_structured if lab.last_structured and lab.last_structured['source_epoch'] == lab.orientation_epoch else None, 'scene_memory': lab.scene_memory_status(), 'elapsed': round(time.monotonic()-lab.started, 1) if lab.busy else 0, 'change_score': round(lab.change_score, 2), 'focus': dict(lab.focus) if lab.focus else None, 'tracking': lab.tracking, 'losses': lab.losses, 'retries': lab.retries, 'attention': lab.attention.model_dump(), 'verifications': lab.verifications, 'view_revision': lab.view_revision, 'requested_view': lab.requested_view, 'settings': lab.settings.model_dump(), 'devices': [camera['device'] for camera in cameras], 'camera_devices': cameras, 'camera_actual': lab.camera_actual}
 
 
 @app.post('/api/settings')
 def settings(value: Settings) -> dict[str, bool]:
     """Apply validated settings; camera mode changes require stop."""
+    camera = find_camera(lab.cameras.list(), value.camera)
     with lab.lock:
         old = lab.settings
+        if camera is not None and not (lab.camera_thread and lab.camera_thread.is_alive()):
+            value = value.model_copy(update={'camera': camera['id']})
         if old.model_id != value.model_id and (lab.busy or (lab.process and lab.process.poll() is None)):
             raise HTTPException(409, "Сначала выключите модель и дождитесь завершения запроса")
         if lab.camera_thread and lab.camera_thread.is_alive() and any(getattr(old, k) != getattr(value, k) for k in ('camera', 'width', 'height', 'fps')):

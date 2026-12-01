@@ -89,6 +89,9 @@ class PanelTest(unittest.TestCase):
                             if (testEvents[i].kind === 'question') testEvents.splice(i, 1);
                         }}
                     }}
+                    if (path === '/api/settings') {{
+                        Object.assign(testStatus.settings, JSON.parse(options.body));
+                    }}
                     if (path === '/api/control/camera-on') {{
                         testStatus.camera = testStatus.camera_active = testStatus.source_ready = true;
                         testStatus.source_epoch++;
@@ -173,6 +176,23 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(title.get_attribute('data-state'), 'off')
             page.evaluate("async()=>{testStatus.model=true;await refresh()}")
             self.assertEqual(title.get_attribute('data-state'), 'ready')
+            # Device labels remain friendly and mode options follow the selected camera.
+            page.evaluate("""async()=>{
+                window.savedCameraSettings={...testStatus.settings};
+                testStatus.camera_devices=[
+                    {id:'/dev/v4l/by-id/sony',device:'/dev/video0',name:'Sony PlayStation Eye',modes:[{width:640,height:480,fps:30,format:'YUYV'}]},
+                    {id:'/dev/v4l/by-id/general',device:'/dev/video1',name:'GENERAL WEBCAM',modes:[{width:640,height:480,fps:30,format:'MJPG'},{width:1920,height:1080,fps:30,format:'MJPG'}]}
+                ];await refresh();
+            }""")
+            self.assertEqual(page.locator('#camera option').all_text_contents(), ['Sony PlayStation Eye', 'GENERAL WEBCAM'])
+            page.select_option('#camera', '/dev/v4l/by-id/general')
+            page.wait_for_function("!cameraEditing && testStatus.settings.camera==='/dev/v4l/by-id/general'")
+            page.select_option('#resolution', '1920x1080')
+            page.wait_for_function("!cameraEditing && testStatus.settings.width===1920")
+            self.assertEqual(page.locator('#fps option').all_text_contents(), ['30'])
+            page.evaluate("async()=>{testStatus.camera_devices.pop();await refresh()}")
+            self.assertEqual(page.locator('#camera option').all_text_contents(), ['Выбранная камера недоступна', 'Sony PlayStation Eye'])
+            page.evaluate("async()=>{testStatus.camera_devices=[];testStatus.settings=window.savedCameraSettings;await refresh()}")
             # Settings are independent; values survive collapse and restore.
             self.assertTrue(page.locator('#settings-source').is_visible())
             self.assertEqual(page.locator('.settings-content:visible').count(), 1)
